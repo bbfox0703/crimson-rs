@@ -15,3 +15,20 @@ dynamic = ["version"]
 # get from `cargo build --features c_abi`.
 features = ["python"]
 python-source = "python"
+
+[dependency-groups]
+dev = [
+    "maturin>=1.0,<2.0",
+]
+
+# uv rebuilds the editable extension when one of these changes. Its default
+# key is pyproject.toml alone, so a Rust edit or a `git pull` would leave
+# `uv run` on the previous .pyd.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = ".cargo/config.toml" },
+    { file = "src/**/*.rs" },
+]

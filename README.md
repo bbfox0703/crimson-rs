@@ -40,7 +40,7 @@ The crate ships **three composable Cargo features**, and the FFI surfaces are **
 |---|---|---|---|
 | `default = []` | — | Bare pure-Rust core (parsers + containers); no C-ABI, no PyO3 | `cargo build` |
 | `c_abi` | **off** | `extern "C"` surface for native / C# consumers → `crimson_rs.dll` + `crimson_rs.lib` (PyO3 **not** linked) | `cargo build --release --features c_abi` |
-| `python` | **off** | PyO3 bindings (`extension-module`) → the importable `crimson_rs` wheel | `maturin develop` / `maturin build --release` |
+| `python` | **off** | PyO3 bindings (`extension-module`) → the importable `crimson_rs` wheel | `uv run maturin develop` / `uv run maturin build --release` |
 
 So **PyO3 is not built by default** — it only links when the `python` feature is active (which `[tool.maturin]` auto-enables for the wheel). Likewise the C-ABI surface only exists under `--features c_abi`. The two consumer features are independent and composable; CI lints their union (`--features c_abi,python`). Nothing is published — build what you need: `maturin build --release` produces the `python` wheel, `cargo build --release --features c_abi` produces the **`.dll` / `.lib`** in one pass (zero transitive DLL dependencies — see [`docs/c-sharp-nativeaot-integration.md`](docs/c-sharp-nativeaot-integration.md)).
 
@@ -49,7 +49,7 @@ So **PyO3 is not built by default** — it only links when the `python` feature 
 **Prerequisites:** Crimson Desert installed locally + this repo. The item order comes from the game's own `iteminfo` headers, so no key dump is needed; the bundled [`data/keys.txt`](data/keys.txt) is only cross-checked when present (see [`data/README.md`](data/README.md)).
 
 ```powershell
-python scripts\export_for_ce.py
+uv run python scripts\export_for_ce.py
 ```
 
 That single command writes everything `Generate_item_id_list.ps1` needs to `out/`. The script auto-discovers every language the game ships (15 as of 2.06 — eng, jpn, kor, zho-tw, zho-cn, …) under whichever PALOC layout is installed — the pre-2.01 single `localizationstring_<lang>.paloc` blob, or 2.01’s 39 per-namespace files per language (LZ4-wrapped from 2.03), merged back into one table — and emits one `paloc_<lang>.json` plus one CE dropdown file per language.
@@ -96,13 +96,14 @@ A Python binding is provided to parse, modify, and write back `iteminfo_decompre
 
 ### Installation
 
-**Build from source** — there is no published wheel. The rolling "Development Build" pre-release this section used to link was retired on 2026-08-09 (traffic showed no external consumers), so the only supported path is a local build from a Python 3.12 venv:
+**Build from source** — there is no published wheel. The rolling "Development Build" pre-release this section used to link was retired on 2026-08-09 (traffic showed no external consumers), so the only supported path is a local build. [`uv`](https://docs.astral.sh/uv/) manages Python 3.12 and the venv:
 
 ```bash
-python -m maturin build --release && pip install target/wheels/crimson_rs-*.whl
+uv sync                              # .venv + the editable extension
+uv run maturin build --release       # or: a wheel in target/wheels/
 ```
 
-For development, `maturin develop --release` installs it editable into the active venv. The wheel is `abi3` for Python ≥ 3.12, so the venv must be 3.12 or newer.
+For development, `uv run maturin develop --release` rebuilds it editable into `.venv`, and `uv run` rebuilds it when the Rust sources changed. The wheel is `abi3` for Python ≥ 3.12, so it installs into any 3.12+ environment.
 
 ### Quick Start
 
@@ -208,7 +209,7 @@ with open("items.csv", "w", newline="") as f:
 | 1.06 | 6,253 | none (parser unchanged from 1.05) |
 | 1.05 | 6,236 | `+` `icon_path_alt` (StringInfoKey) + `unk_flag: u8` inside each `ItemIconData`; `+` `unk_pre_pattern_key: u32` + `unk_pre_pattern_flag: u8` before `pattern_description_data_list` |
 
-To parse a previous-patch binary, install that patch's wheel as a sibling package via the recipe in [`docs/historical-parser-setup.md`](docs/historical-parser-setup.md) — `pip install --target=.crimson_rs_107 …` and `import` from that path. Two helper modes are also available for diagnostic / recovery work on the current target:
+To parse a previous-patch binary, install that patch's wheel as a sibling package via the recipe in [`docs/historical-parser-setup.md`](docs/historical-parser-setup.md) — `uv pip install --target .crimson_rs_107 …` and `import` from that path. Two helper modes are also available for diagnostic / recovery work on the current target:
 
 ```python
 # Tracked mode — returns byte-range metadata for each parsed field; used by

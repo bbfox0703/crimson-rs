@@ -21,7 +21,7 @@ Produces, in a single run, everything `Generate_item_id_list.ps1` needs:
     └── output_<lang>.txt         # ...one per remaining language
 
 Usage:
-    python scripts/export_for_ce.py [--game-dir PATH] [--out PATH]
+    uv run python scripts/export_for_ce.py [--game-dir PATH] [--out PATH]
                                     [--order header|keys] [--no-dlc]
                                     [--keys PATH] [--dlc-keys PATH]
 

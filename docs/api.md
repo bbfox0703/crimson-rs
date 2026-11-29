@@ -98,7 +98,7 @@ output_dir/
 
 **Writing into the game folder.** `pack_mod` only reads the game folder. Its siblings
 `crimson_rs.create_pack.create_pack_group` / `create_pack_group_from_folder` write the group into
-the game folder and rewrite `meta/0.papgt` **in place**, and `python -m crimson_rs.validate_game_dir`
+the game folder and rewrite `meta/0.papgt` **in place**, and `uv run python -m crimson_rs.validate_game_dir`
 rewrites stale checksums in place. Since 2026-11-28 each copies `0.papgt` to
 `0.papgt.bak-<timestamp>` first (the 2.04+ trailer cannot be recomputed, so the original bytes are
 the only way back), `validate_game_dir --dry-run` only reports, and a pack that fails partway

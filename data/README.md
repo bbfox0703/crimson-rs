@@ -79,7 +79,7 @@ By contrast everything in `out/` (`iteminfo.pabgb`, `items.jsonl`, `paloc_*.json
 ## Regenerating the non-iteminfo per-table snapshots after a patch
 
 ```powershell
-python scripts\dump_gamedata_keys.py --version 1.09
+uv run python scripts\dump_gamedata_keys.py --version 1.09
 ```
 
 Writes `data\gamedata-keys-1.09\<table>.txt` for each of the 30 PABGH-indexed tables (auto-detects four PABGH shapes: `u32cnt+(u32,u32)*`, `u16cnt+(u32,u32)*`, `u16cnt+(u16,u32)*`, `u16cnt+(u8,u32)*`). For most patches this is a near-no-op — diff the new directory against the previous one (`diff -r data\gamedata-keys-1.08 data\gamedata-keys-1.09`) to see exactly which keys Pearl Abyss added or removed per table. Useful for spotting "the patch notes said X new factions" without spinning up the bridges or reading binary.

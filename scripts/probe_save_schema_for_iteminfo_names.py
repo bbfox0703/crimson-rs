@@ -11,7 +11,7 @@ the field name is right there. If it carries a "SummonTag" / "EquipQuickSlot" /
 
 Run from repo root::
 
-    python scripts/probe_save_schema_for_iteminfo_names.py
+    uv run python scripts/probe_save_schema_for_iteminfo_names.py
 """
 from __future__ import annotations
 import os

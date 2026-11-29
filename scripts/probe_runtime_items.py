@@ -17,7 +17,7 @@ scans each object for offsets whose value equals a known iteminfo field on
 patch to see whether the offsets in docs/runtime-item-objects.md still hold.
 
 Usage (the game must be running; run export_for_ce.py first):
-    python -I scripts/probe_runtime_items.py --array 0x2A962770000 [--items out/items.jsonl]
+    uv run python -I scripts/probe_runtime_items.py --array 0x2A962770000 [--items out/items.jsonl]
         [--stride 48 --object-at 0x20]     (2.05.01: --stride 24 --object-at 0x08)
 """
 

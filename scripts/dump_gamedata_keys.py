@@ -15,7 +15,7 @@ the dumps are safe to commit (matching the existing keys-1.0X.txt
 policy in `data/CLAUDE.md`).
 
 Usage:
-    python scripts\\dump_gamedata_keys.py [--game-dir PATH]
+    uv run python scripts\\dump_gamedata_keys.py [--game-dir PATH]
                                           [--version 1.08]
                                           [--out data\\gamedata-keys-1.08]
 """

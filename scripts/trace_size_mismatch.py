@@ -10,8 +10,8 @@ Strategy:
      point where the suffixes realign.
 
 Usage:
-    python scripts/trace_size_mismatch.py 1
-    python scripts/trace_size_mismatch.py 1002138
+    uv run python scripts/trace_size_mismatch.py 1
+    uv run python scripts/trace_size_mismatch.py 1002138
 """
 
 from __future__ import annotations

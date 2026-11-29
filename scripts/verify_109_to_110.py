@@ -16,7 +16,7 @@ schema change we missed OR a content drift mid-item (the latter is
 fine, just informational).
 
 Usage:
-    python scripts/verify_109_to_110.py
+    uv run python scripts/verify_109_to_110.py
 """
 
 from __future__ import annotations

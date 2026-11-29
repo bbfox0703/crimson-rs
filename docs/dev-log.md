@@ -25,6 +25,36 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-11-29 — Python goes through uv
+
+The maintainer removed the global Python from one PC (the `X:` one); `uv` manages every Python
+environment, 3.12 by default. The repo's `.venv` pointed at the removed interpreter and no longer ran.
+
+- **Environment:** `.venv` recreated by uv (3.12.16). `.python-version` pins 3.12. `maturin` is the
+  one dev dependency (`[dependency-groups]`), and `uv.lock` is committed. Of the packages the old
+  global install had, no repo code imports the others except `pillow`, in `decode_worldmap_dds.py`;
+  that one runs with `uv run --with pillow`.
+- **`[tool.uv] cache-keys`:** uv's default key is `pyproject.toml` alone. Measured without the setting:
+  after a Rust source change `uv run` kept the old `.pyd`, and with the `.pyd` deleted it failed with
+  `ModuleNotFoundError`. With the Rust sources, `Cargo.toml` / `Cargo.lock` and `.cargo/config.toml` as
+  keys, `uv run` rebuilds on a change (about 7 s; a temporary edit of `PARSER_MIN_GAMEDATA_PATCH` showed
+  up in `PARSER_TARGET` and went away on restore) and costs about 0.2 s otherwise. A deleted or
+  overwritten `.pyd` still goes unnoticed; `uv run maturin develop --release` fixes that.
+- **Docs:** `CLAUDE.md`, `scripts/CLAUDE.md`, the READMEs, `docs/api.md`,
+  `docs/historical-parser-setup.md` and the usage lines of the active scripts use `uv run` /
+  `uv pip`. `scripts/archive/`, `docs/archive/` and old entries are untouched. The lint note no longer
+  asks for `PYO3_PYTHON`: with no Python on `PATH`, bare `cargo clippy` with the `python` feature
+  passes, and so does `uv run cargo clippy`. It also said CI does not pin Python; CI pins 3.12.
+- **Lua:** 5.4 is removed on that PC. Nothing in this repo runs a Lua interpreter; CE scripts run in
+  Cheat Engine (Lua 5.3).
+- **Checked:** `uv sync --locked` in a fresh copy of the tree, `export_for_ce.py` (8,379 ok, header
+  order agrees), live iteminfo round-trip byte-identical (7,068 items), the sibling-parser recipe in
+  PowerShell, strict clippy, and 448 tests with no game data. The live test suite was not rerun: no
+  Rust source changed.
+- **Not established:** whether the other PC has uv. It needs it before its next `git pull` is usable
+  with these commands; its old `.venv` can go (`uv venv --clear`, then `uv sync`).
+- **CrimsonAtomtic:** nothing from this change. Its own Python tooling is that repo's to move.
+
 ## 2026-11-28 — Scalar tags in the block JSON, a missioninfo Python binding, an open PAMT handle
 
 Three requests from CrimsonAtomtic's audit, each replacing a workaround on the C# side.
