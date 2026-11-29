@@ -7,7 +7,7 @@ uncompressed BGRA/RGBA cases). Writes side-by-side PNGs into the same
 directory.
 
 Usage:
-    python scripts/decode_worldmap_dds.py
+    uv run --with pillow python scripts/decode_worldmap_dds.py
 """
 
 from __future__ import annotations

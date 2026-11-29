@@ -22,7 +22,7 @@ Output: `out/diff_111_112/report.txt` — sorted by event signature so
 schema changes show up as the top-frequency lines.
 
 Usage:
-    python scripts/diff_111_112.py
+    uv run python scripts/diff_111_112.py
 """
 
 from __future__ import annotations

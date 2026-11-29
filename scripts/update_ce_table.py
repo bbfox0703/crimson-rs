@@ -36,7 +36,7 @@ the game's own key array. The archived tables are read with the installed
 that build still parses, i.e. the last patch, before the parser moves on.
 
 Usage:
-    python scripts/update_ce_table.py --ct "D:/Github/My-Cheat-Tables/Crimson Desert/CrimsonDesert.CT"
+    uv run python scripts/update_ce_table.py --ct "D:/Github/My-Cheat-Tables/Crimson Desert/CrimsonDesert.CT"
         [--out out] [--props-bin "<archive>/<prev>"]
         [--game-dir PATH] [--dry-run]
 """

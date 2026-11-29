@@ -18,7 +18,7 @@ decompressed binaries (gitignored game content — they live in the portable
 archive, never the repo).
 
 Usage:
-    python scripts\\extract_gamedata_bin.py --version 2.02 --paloc eng \\
+    uv run python scripts\\extract_gamedata_bin.py --version 2.02 --paloc eng \\
         --out "X:\\Crimson Desert\\gamedata-bin\\2.02"
     # --out defaults to <archive-from-env>/<version> if CRIMSON_GAMEDATA_BIN is set,
     # else must be given explicitly.

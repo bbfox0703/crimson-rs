@@ -19,11 +19,11 @@ git archive <commit> src Cargo.toml Cargo.lock pyproject.toml python .cargo | ta
 
 # 2. Build the wheel from that export.
 cd ../crimson-rs-<ver>
-maturin build --release
+uv run --project ../crimson-rs --no-sync maturin build --release
 
 # 3. Install it into a target dir inside the main repo, NOT into site-packages.
 cd ../crimson-rs
-pip install --target=.crimson_rs_<ver> --force-reinstall --no-deps `
+uv pip install --target .crimson_rs_<ver> --reinstall --no-deps `
     ../crimson-rs-<ver>/target/wheels/crimson_rs-0.1.0-cp312-abi3-win_amd64.whl
 ```
 

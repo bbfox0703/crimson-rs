@@ -11,7 +11,7 @@ schema)? If cross-match ~= 0, dual-schema is unambiguous and we can keep
 the live 1.12 data.
 
 Usage:
-    python scripts/diff_dyeslot_111_112.py
+    uv run python scripts/diff_dyeslot_111_112.py
 """
 
 from __future__ import annotations

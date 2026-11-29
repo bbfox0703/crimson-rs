@@ -26,13 +26,13 @@ The fastest "did Pearl Abyss break anything?" loop:
 
     ```powershell
     $env:CRIMSON_GAMEDATA_BIN = "X:\Crimson Desert\gamedata-bin"   # wherever the archive lives
-    python scripts\extract_gamedata_bin.py --version <new> --paloc eng
+    uv run python scripts\extract_gamedata_bin.py --version <new> --paloc eng
     ```
 
     From 2.04, also keep the DLC tree (add one `--game-dir` run per `dlc/<name>`):
 
     ```powershell
-    python scripts\extract_gamedata_bin.py --version <new>-dlc_01 --game-dir "<install>\dlc\dlc_01" --paloc eng --out "<archive>\<new>\dlc_01"
+    uv run python scripts\extract_gamedata_bin.py --version <new>-dlc_01 --game-dir "<install>\dlc\dlc_01" --paloc eng --out "<archive>\<new>\dlc_01"
     ```
 
     Then append a `<new>` entry to that folder's `README.txt`. This is the
@@ -57,7 +57,7 @@ The fastest "did Pearl Abyss break anything?" loop:
     stored in the game's LZ4 container (~7 MB for English); the MANIFEST
     says so, and `parse_paloc_bytes` reads either layout.
 
-1. Update the live game install. Refresh `data\keys.txt` via the CE Lua dumper, since 2.06 the standalone `My-Cheat-Tables\Crimson Desert\Dump in-game item key array.CEA` (no longer an entry in the CT); it writes the whole base + DLC array to one `keys.txt`, which `--keys` compares in full (see [`../data/README.md`](../data/README.md)). If its AOB stops matching, read the array with `ReadProcessMemory` instead (see "keys.txt structure"). **Before the next step, copy the previous patch's export aside** (`out\iteminfo.pabgb`, `items.jsonl`, `paloc_*.json`, `output*.txt` → `out\export-<old>\`): the exporter overwrites them, and those per-language `paloc_*.json` tables are the only previous-version item-name *text* that survives a patch, because the `gamedata-bin` archive excludes PALOC. On 2.02 that copy is what showed item names unchanged in all 15 languages. Run `python scripts\export_for_ce.py --dlc-keys <dump>\keys-dlc.txt`. If parser status comes back `ok=<N>  leftover=0  fail=0  no_anchor=0` (plus a per-source `base` / `dlc_01` line), no schema drift — you're done; `N` is base + DLC-only items. The cross-check lines should say the CE dumps agree with the header order; if one doesn't, the in-game order has moved away from the headers, which the exporter would otherwise follow silently. Then run `python scripts\update_ce_table.py --ct <CrimsonDesert.CT>` to carry the CE table over (dropdowns, item defines by key, the item data table; conventions in [`README.md`](README.md) "Refresh CE dropdown after a game patch") and read the `[!]` lines and range changes in `out\ce_update_report.txt`. While the parser can't read the new patch, add `--props-bin <archive>\<prev>` so the per-item properties come from the last version.
+1. Update the live game install. Refresh `data\keys.txt` via the CE Lua dumper, since 2.06 the standalone `My-Cheat-Tables\Crimson Desert\Dump in-game item key array.CEA` (no longer an entry in the CT); it writes the whole base + DLC array to one `keys.txt`, which `--keys` compares in full (see [`../data/README.md`](../data/README.md)). If its AOB stops matching, read the array with `ReadProcessMemory` instead (see "keys.txt structure"). **Before the next step, copy the previous patch's export aside** (`out\iteminfo.pabgb`, `items.jsonl`, `paloc_*.json`, `output*.txt` → `out\export-<old>\`): the exporter overwrites them, and those per-language `paloc_*.json` tables are the only previous-version item-name *text* that survives a patch, because the `gamedata-bin` archive excludes PALOC. On 2.02 that copy is what showed item names unchanged in all 15 languages. Run `uv run python scripts\export_for_ce.py --dlc-keys <dump>\keys-dlc.txt`. If parser status comes back `ok=<N>  leftover=0  fail=0  no_anchor=0` (plus a per-source `base` / `dlc_01` line), no schema drift — you're done; `N` is base + DLC-only items. The cross-check lines should say the CE dumps agree with the header order; if one doesn't, the in-game order has moved away from the headers, which the exporter would otherwise follow silently. Then run `uv run python scripts\update_ce_table.py --ct <CrimsonDesert.CT>` to carry the CE table over (dropdowns, item defines by key, the item data table; conventions in [`README.md`](README.md) "Refresh CE dropdown after a game patch") and read the `[!]` lines and range changes in `out\ce_update_report.txt`. While the parser can't read the new patch, add `--props-bin <archive>\<prev>` so the per-item properties come from the last version.
 
     If it instead dies with `directory '...' not found in 0008/0.pamt` — the way 2.01 did — the container moved, not the schema. Dump the new tree with
 
@@ -82,7 +82,7 @@ The fastest "did Pearl Abyss break anything?" loop:
     Then drop a copy of the new `0008/` archive next to the previous baselines (under `BASELINES_ROOT`) and run [`archive/probe_skill_versions.py`](archive/probe_skill_versions.py) with the new version added to its `VERSIONS` list. The drift table at the bottom shows exactly which `type_id` tail sizes changed (and whether the format flag flipped). Update `src/skill_info/` accordingly — usually nothing needs changing because the brute-force probe absorbs size drift, but a new format-flag flip would need parser logic changes.
 5. **Save-side probes** (run only if downstream reports the editor breaking; not part of the routine green-light loop): the `#[ignore]` diagnostics and what each one catches are in [`../docs/save-side-probes.md`](../docs/save-side-probes.md). Invoke with `cargo test --lib --features c_abi <probe_name> -- --ignored --nocapture`.
 6. There is no publish step — `ci.yml` is the only workflow.
-7. **Snapshot the per-table key lists.** Run `python scripts\dump_gamedata_keys.py --version <new>` ([`dump_gamedata_keys.py`](dump_gamedata_keys.py); `--version` is required) to write the new `data\gamedata-keys-<ver>\<table>.txt` directory. This is the cross-version anchor snapshot for every non-iteminfo gamedata table (skill, mission, quest, stage, gimmick, character, faction, store, mercenary, the dye triple, the niche bridges, stringinfo, etc.), plus `<table>.<dlc>.txt` from every installed DLC, iteminfo included (65 files and 237 K keys on 2.06; 30 tables before it). Keep it committed alongside the new `data\keys-<ver>.txt`; future-patch diffs read it the same way `keys-1.07.txt` already serves iteminfo cross-version comparisons.
+7. **Snapshot the per-table key lists.** Run `uv run python scripts\dump_gamedata_keys.py --version <new>` ([`dump_gamedata_keys.py`](dump_gamedata_keys.py); `--version` is required) to write the new `data\gamedata-keys-<ver>\<table>.txt` directory. This is the cross-version anchor snapshot for every non-iteminfo gamedata table (skill, mission, quest, stage, gimmick, character, faction, store, mercenary, the dye triple, the niche bridges, stringinfo, etc.), plus `<table>.<dlc>.txt` from every installed DLC, iteminfo included (65 files and 237 K keys on 2.06; 30 tables before it). Keep it committed alongside the new `data\keys-<ver>.txt`; future-patch diffs read it the same way `keys-1.07.txt` already serves iteminfo cross-version comparisons.
 8. **Move every "current version" mention to the new patch** — they are easy to miss because nothing fails when they go stale (on 2.05 the README badge still said 2.04.08 after the merge). Check each of these, then grep the repo for the previous version string and update whatever still presents it as current (rows in history tables stay):
     - `README.md`: the `Game-Crimson Desert 1.05–<ver>` badge; the "Crimson Desert 1.05–<ver>" bullet under "Game versions" and its "currently <ver>" item counts (that list holds what is true now; per-patch history goes in the tables, not there); the "row counts are <ver>" catalog list and the `stageinfo` / `questinfo` counts beside it; the language count and coverage table under the `export_for_ce` section; the "Per-patch parser (currently <ver>)" heading, the anchor link pointing at it, and a new row at the top of its table (newest first).
     - `CLAUDE.md` (repo root): the opening "Supports … currently <ver>" paragraph, the "Current layout facts" list (only what is true now), "Current: …, paver …" in the carry-forward list, and "Latest validated" under Active workstreams. The new patch's story goes in [`../docs/validated-patches.md`](../docs/validated-patches.md) (a table row, and a summary paragraph if it drifted) and a [`../docs/dev-log.md`](../docs/dev-log.md) entry, not in `CLAUDE.md`, which must stay under 40 KB.
@@ -96,6 +96,7 @@ The maintainer works on two Windows PCs, and these notes describe where things l
 - **Version archive** (the step-0 output): on the PC with Google Drive mounted it is `G:\我的雲端硬碟\temp\Crimson Desert\bin_backup\<ver>\`, flat bins one folder per version, `paloc\eng\` from 2.02 and a `dlc_01\` subfolder (with its own `paloc\eng\`) from 2.04. That PC has no `X:` drive, so pass `--out "G:/我的雲端硬碟/temp/Crimson Desert/bin_backup/<ver>"` to `extract_gamedata_bin.py`. Append each new version to `bin_backup\README.txt`. Older baselines (1.13.01, 1.15, 1.16, loose `iteminfo.<ver>.pabgb` copies) used other layouts and some exist only on the other PC. **On the PC with an `X:` drive** (no Google Drive) the archive is `X:\Crimson Desert\gamedata-bin\<ver>\` with its own `README.txt`: 1.03.01 through 2.06 (2.04.08 and 2.05.01 included) as of 2026-11-27. There `$env:CRIMSON_GAMEDATA_BIN = "X:\Crimson Desert\gamedata-bin"` is the default and no `--out` is needed.
 - **G: is a Google Drive stream.** `ls -la` on one version folder took minutes and `du -sb` timed out; walk it with Python `os.scandir` and hash with `read_bytes` instead (~30 s for a whole version).
 - **Dating the install and spotting a queued patch:** `D:\SteamLibrary\steamapps\appmanifest_3321460.acf`. `lastupdated` is the epoch of the last Steam patch and `buildid` the build; a queued patch shows `StateFlags 6` plus `TargetBuildID`, `BytesToDownload` and `ScheduledAutoUpdate`. The top-level group folders' mtimes show which groups a patch rewrote. Builds seen: 2.02 = 25246367, 2.03 = 25381195, 2.04 = 26345091, 2.05 = 26636972, 2.05.01 = 26776744, 2.06 = 26949954.
+- **Python and Lua:** the X: PC has no global Python (as of 2026-11-29); `uv` manages all of it (see Development in the root [`CLAUDE.md`](../CLAUDE.md)). Lua 5.4 is gone there too: run CE Lua in Cheat Engine itself, or install Lua 5.3, the version CE uses.
 - **Saves** live under `%LOCALAPPDATA%\Pearl Abyss\CD\save\<account id>\slot<N>\save.save`; the live-save tests search that folder themselves, but several pin a slot (`slot107`, `slot103`) and the save probes take `CRIMSON_SAVE_A` / `CRIMSON_SAVE_B`. Which slot holds which patch's save differs per machine, so check the slot's mtime instead of assuming.
 
 ### Validated patches
@@ -105,7 +106,7 @@ The per-patch table (item counts, parse status, what drifted and how it was pinn
 ## Sanity-check on a fresh checkout / new patch
 
 ```powershell
-python scripts\export_for_ce.py
+uv run python scripts\export_for_ce.py
 ```
 
 Expect `parser status: ok=<N>  leftover=0  fail=0  no_anchor=0`, where `N` is the base item count (the per-patch value is in [`../docs/validated-patches.md`](../docs/validated-patches.md)) plus the DLC-only rows (1,311 on 2.05), and a `keys.txt: agrees with the header order` line. `no_anchor` only applies to `--order keys`, where a non-zero value means `keys.txt` has entries past the real array end — see the "keys.txt structure" section below.
@@ -113,9 +114,9 @@ Expect `parser status: ok=<N>  leftover=0  fail=0  no_anchor=0`, where `N` is th
 For a finer-grained per-cluster view if anything breaks:
 
 ```powershell
-python scripts\anchor_diff.py --keys data\keys.txt --pabgb out\iteminfo.pabgb `
+uv run python scripts\anchor_diff.py --keys data\keys.txt --pabgb out\iteminfo.pabgb `
     --baseline out\baselines\1.04\items.jsonl --out out\anchors.json
-python scripts\analyze_per_item.py --anchors out\anchors.json --pabgb out\iteminfo.pabgb
+uv run python scripts\analyze_per_item.py --anchors out\anchors.json --pabgb out\iteminfo.pabgb
 ```
 
 ## Investigation order if a future patch breaks parsing
@@ -129,8 +130,8 @@ python scripts\analyze_per_item.py --anchors out\anchors.json --pabgb out\itemin
 
       ```powershell
       git archive HEAD src Cargo.toml Cargo.lock pyproject.toml python .cargo | tar -x -C <tmp>
-      cd <tmp>; maturin build --release -o dist
-      pip install --target <tmp>\pkg --no-deps --force-reinstall <tmp>\dist\*.whl
+      cd <tmp>; uv run --project D:\Github\crimson-rs --no-sync maturin build --release -o dist
+      cd D:\Github\crimson-rs; uv pip install --target <tmp>\pkg --no-deps --reinstall (Get-Item <tmp>\dist\*.whl).FullName
       ```
 
       then `sys.path.insert(0, r"<tmp>\pkg")` before `import crimson_rs` (and `del sys.modules["crimson_rs"]` between the two imports if you need both parsers in one process). **Don't reach for `git worktree add`** on a historical commit — commits before 2026-11-27 still carry git-crypt'd save fixtures under `tests/fixtures/saves/`, and a worktree of one can fail with `external filter 'git-crypt smudge' failed`. `git archive` with an explicit path list sidesteps them entirely. (The saves now live in the private `crimson-rs-private` repo; see `src/test_fixtures.rs`.)

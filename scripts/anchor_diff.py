@@ -3,7 +3,7 @@ then compare against the 1.04 baseline items.jsonl to find structural
 differences (new/removed fields and where the bytes are inserted).
 
 Usage:
-    python scripts/anchor_diff.py
+    uv run python scripts/anchor_diff.py
         --keys "D:/.../keys.txt"
         --pabgb "D:/.../iteminfo_1.05.pabgb"
         --baseline "D:/.../iteminfo_dump/items.jsonl"

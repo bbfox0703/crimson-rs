@@ -5,14 +5,14 @@ Driver and diagnostic Python scripts for working with Crimson Desert game data.
 ## What you almost always want to run
 
 ```powershell
-python scripts\export_for_ce.py
+uv run python scripts\export_for_ce.py
 ```
 
 One command, three deliverables (`out\items.jsonl`, a `paloc_*.json` per language, an `output*.txt` CE dropdown list per language), covering the base game plus any installed DLC (`(DLC1)`-prefixed, after the base items). See the project [`README.md`](../README.md) for the full description.
 
 **Prerequisites:**
 1. Crimson Desert installed (the script auto-detects D:/F:/E:/C: SteamLibrary paths; override with `--game-dir`).
-2. `crimson_rs` Python wheel installed — build into a **Python 3.12** venv (the wheel is `abi3` for ≥ 3.12): `maturin develop --release` inside `.venv`, or `maturin build --release && pip install target/wheels/crimson_rs-*.whl` from the repo root. Run this script from that same env.
+2. [`uv`](https://docs.astral.sh/uv/): `uv run` creates `.venv` (Python 3.12) and builds `crimson_rs` into it; `uv run maturin develop --release` forces a rebuild.
 3. Optional: `data/keys.txt` (bundled CE dump of the in-game key order). The order comes from the `iteminfo` headers; the dump is only cross-checked. See [`../data/README.md`](../data/README.md).
 
 ## Index
@@ -70,19 +70,19 @@ Every diagnostic script accepts `--game-dir <path>` to point at the Crimson Dese
 
 ```powershell
 # 1. Run the exporter. The order comes from the iteminfo headers (base, then DLC-only rows).
-python scripts\export_for_ce.py
+uv run python scripts\export_for_ce.py
 # 2. Optional cross-check: re-dump the key array from the running game (CE: the standalone
 #    My-Cheat-Tables/Crimson Desert/Dump in-game item key array.CEA next to CrimsonDesert.CT) and pass it;
 #    the run reports whether it agrees. Since 2.06 the dump is the whole base + DLC array in one keys.txt,
 #    so --dlc-keys is not needed.
-python scripts\export_for_ce.py --keys path\to\keys.txt
+uv run python scripts\export_for_ce.py --keys path\to\keys.txt
 #    Through 2.05.01 the dumper was an entry in CrimsonDesert.CT and wrote two segments:
-#    python scripts\export_for_ce.py --keys path\to\keys.txt --dlc-keys path\to\keys-dlc.txt
+#    uv run python scripts\export_for_ce.py --keys path\to\keys.txt --dlc-keys path\to\keys-dlc.txt
 # 3. Update the CE table itself: dropdowns, item defines, the item data table.
-python scripts\update_ce_table.py --ct "D:\Github\My-Cheat-Tables\Crimson Desert\CrimsonDesert.CT"
+uv run python scripts\update_ce_table.py --ct "D:\Github\My-Cheat-Tables\Crimson Desert\CrimsonDesert.CT"
 #    If the parser can't read the new patch yet (items.jsonl has keys only), take max stack and
 #    inventory tab from the last archived version, matched by item key:
-python scripts\update_ce_table.py --ct "...\CrimsonDesert.CT" --props-bin "X:\Crimson Desert\gamedata-bin\<prev>"
+uv run python scripts\update_ce_table.py --ct "...\CrimsonDesert.CT" --props-bin "X:\Crimson Desert\gamedata-bin\<prev>"
 # 4. Read out\ce_update_report.txt: lines marked [!] (a define whose comment and ID disagreed, a
 #    range whose start is past its end) and any item that entered or left a range.
 ```
@@ -98,7 +98,7 @@ The table's conventions that make step 3 work:
 
 ```powershell
 # 1. Anchor every key in the new binary, cross-reference with the previous baseline.
-python scripts\anchor_diff.py `
+uv run python scripts\anchor_diff.py `
     --keys data\keys.txt `
     --pabgb out\iteminfo.pabgb `
     --baseline out\baselines\1.05\items.jsonl `
@@ -106,12 +106,12 @@ python scripts\anchor_diff.py `
 
 # 2. Per-item analysis — how often the parser fits cleanly vs leaves trailing
 #    bytes vs fails mid-item. Guides what fields to add/remove.
-python scripts\analyze_per_item.py `
+uv run python scripts\analyze_per_item.py `
     --anchors out\anchors.json `
     --pabgb out\iteminfo.pabgb
 
 # 3. If anything has leftover, dump the unconsumed bytes to figure out what fields are missing.
-python scripts\inspect_leftover_bytes.py `
+uv run python scripts\inspect_leftover_bytes.py `
     --anchors out\anchors.json `
     --pabgb out\iteminfo.pabgb `
     --leftover 88
@@ -122,7 +122,7 @@ For a fail-mode check: **start with the anchor scanner**, not the schema. The 1.
 ### Find a string the game displays — which paloc holds it?
 
 ```powershell
-python scripts\probe_paloc_for_keys.py `
+uv run python scripts\probe_paloc_for_keys.py `
     --game-dir "D:\SteamLibrary\steamapps\common\Crimson Desert" `
     --unknown out\unknown_items.json `
     --lang eng
