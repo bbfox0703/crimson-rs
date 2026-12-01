@@ -4735,6 +4735,105 @@ mod hmac_rewrap_tests {
 }
 
 #[cfg(test)]
+mod marriage_reset_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    fn load(path: &std::path::Path) -> *mut CrimsonSaveHandle {
+        let c = CString::new(path.to_str().unwrap()).unwrap();
+        let mut h: *mut CrimsonSaveHandle = std::ptr::null_mut();
+        assert_eq!(unsafe { crimson_save_load_from_file(c.as_ptr(), &mut h) }, error::OK);
+        h
+    }
+
+    fn u32_field(b: &ObjectBlock, name: &str) -> Option<u32> {
+        match &b.fields.iter().find(|f| f.name == name)?.value {
+            FieldValue::Scalar(ScalarValue::U32(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// The top-level index of Dalia's `FieldNPCSaveData`, the index of its
+    /// marital list and that list's elements.
+    fn marital(h: *mut CrimsonSaveHandle) -> (usize, usize, Vec<ObjectBlock>) {
+        const DALIA: u32 = 4009;
+        let blocks = unsafe { &(*h).blocks };
+        let bi = blocks
+            .iter()
+            .position(|b| b.class_name == "FieldNPCSaveData" && u32_field(b, "_characterKey") == Some(DALIA))
+            .expect("Dalia's FieldNPCSaveData");
+        let fi = blocks[bi].fields.iter().position(|f| f.name == "_npcMaritialStateDataList").unwrap();
+        match &blocks[bi].fields[fi].value {
+            FieldValue::ObjectList { elements, .. } => (bi, fi, elements.clone()),
+            v => panic!("marital list is {v:?}"),
+        }
+    }
+
+    /// Divorced back to no relationship: making `_maritalState` and `_isParty`
+    /// absent leaves the entry in the shape the game writes for a hero without
+    /// one, resizes no other block, and the written save verifies.
+    #[test]
+    fn marriage_divorce_reset_fixture() {
+        let rel = "2.06.01/marriage/6-divorced/save.save";
+        if crate::test_fixtures::save(rel).is_none() {
+            return;
+        }
+        let h = load(&crate::test_fixtures::saves_dir().join(rel));
+        let (bi, fi, before) = marital(h);
+        let index = |name: &str| before[0].fields.iter().position(|f| f.name == name).unwrap() as u32;
+        let presence = |e: &ObjectBlock| e.fields.iter().map(|f| f.present).collect::<Vec<_>>();
+        assert_ne!(presence(&before[0]), presence(&before[1]), "divorced vs no relationship");
+        let body_len = unsafe { (*h).save.body.len() };
+        let other_blocks = |h: *mut CrimsonSaveHandle| {
+            unsafe { &(*h).blocks }
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != bi)
+                .map(|(_, b)| (b.class_name.clone(), b.data_size))
+                .collect::<Vec<_>>()
+        };
+        let others = other_blocks(h);
+
+        let step = CrimsonPathStep { field_idx: fi as u32, element_idx: 0 };
+        let ops = ["_maritalState", "_isParty"].map(|name| CrimsonScalarPresentBatchOp {
+            block_idx: bi as u32,
+            field_idx: index(name),
+            path: &step,
+            path_len: 1,
+            make_present: 0,
+            bytes: std::ptr::null(),
+            bytes_len: 0,
+        });
+        let mut failed = 0usize;
+        assert_eq!(
+            unsafe { crimson_save_set_scalar_fields_present_batch(h, ops.as_ptr(), ops.len(), &mut failed) },
+            error::OK
+        );
+
+        let dir = std::env::temp_dir().join(format!("crimson-divorce-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("save.save");
+        let c = CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { crimson_save_write_to_file(h, c.as_ptr()) }, error::OK);
+        let back = load(&path);
+        let mut ok = 0;
+        assert_eq!(unsafe { crimson_save_get_hmac_ok(back, &mut ok) }, error::OK);
+        assert_eq!(ok, 1);
+        let (_, _, after) = marital(back);
+        assert_eq!(presence(&after[0]), presence(&after[1]), "same shape as a hero with no relationship");
+        assert_eq!(u32_field(&after[0], "_playableCharacterKey"), Some(1));
+        assert_eq!(unsafe { (*back).save.body.len() }, body_len - 2, "one byte per field");
+        assert_eq!(other_blocks(back), others);
+        assert!(unsafe { &(*back).blocks }.iter().all(|b| b.undecoded_ranges.is_empty()));
+        unsafe {
+            crimson_save_free(back);
+            crimson_save_free(h);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
 mod atomic_write_tests {
     /// The save is written to a temporary file and renamed over the target:
     /// the target ends up with the new bytes and no temporary file is left.

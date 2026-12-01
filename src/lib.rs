@@ -1281,6 +1281,106 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
     }
 
+    /// Seven saves of one marriage (Kliff and Dalia, `CharacterKey` 4009): where
+    /// the marital state and the affinity sit, that the affinity is kept twice
+    /// (`FieldNPCSaveData` and `FriendlySaveData`) with the same value, that the
+    /// witches' romance quests stop for the length of the marriage, and that each
+    /// body re-encodes byte for byte.
+    #[test]
+    fn marriage_stages_fixture() {
+        use crate::save::{Body, FieldValue, ObjectBlock, Save, ScalarValue};
+        const DALIA: u64 = 4009;
+        // The playable characters' CharacterKeys, in list order.
+        const HEROES: [u64; 3] = [1, 6, 4];
+        // Quest_Faction_Graymane_LoveStory_Bari / _Areciel / _Elowen.
+        const WITCH_QUESTS: [u64; 3] = [1_000_854, 1_000_858, 1_000_859];
+
+        fn num(block: &ObjectBlock, name: &str) -> Option<u64> {
+            match &block.fields.iter().find(|f| f.name == name)?.value {
+                FieldValue::Scalar(ScalarValue::Bool(v) | ScalarValue::U8(v)) => Some(u64::from(*v)),
+                FieldValue::Scalar(ScalarValue::U32(v)) => Some(u64::from(*v)),
+                FieldValue::Scalar(ScalarValue::U64(v)) => Some(*v),
+                FieldValue::Scalar(ScalarValue::I64(v)) => Some(*v as u64),
+                FieldValue::Scalar(v) => panic!("{name}: unexpected {v:?}"),
+                _ => None,
+            }
+        }
+        fn list<'a>(block: &'a ObjectBlock, name: &str) -> &'a [ObjectBlock] {
+            match block.fields.iter().find(|f| f.name == name).map(|f| &f.value) {
+                Some(FieldValue::ObjectList { elements, .. }) => elements,
+                _ => &[],
+            }
+        }
+        fn child<'a>(block: &'a ObjectBlock, name: &str) -> Option<&'a ObjectBlock> {
+            match &block.fields.iter().find(|f| f.name == name)?.value {
+                FieldValue::Locator { child: Some(c), .. } => Some(c),
+                _ => None,
+            }
+        }
+
+        // (folder, quest state, (Kliff's _maritalState, _isParty, affinity) on
+        // Dalia's NPC row). A divorce clears the affinity and not `_isParty`.
+        for (dir, quest_state, expected) in [
+            ("1-before", 2, None),
+            ("2-flirt-20", 2, Some((1, None, Some(20)))),
+            ("3-affinity-95", 2, Some((1, None, Some(95)))),
+            ("4-married", 3, Some((2, None, Some(100)))),
+            ("5-travelling", 3, Some((2, Some(1), Some(100)))),
+            ("6-divorced", 2, Some((3, Some(1), None))),
+            ("7-reset-courted-again", 2, Some((1, None, Some(20)))),
+        ] {
+            let Some(bytes) = crate::test_fixtures::save(&format!("2.06.01/marriage/{dir}/save.save")) else {
+                return;
+            };
+            let save = Save::parse(&bytes).unwrap();
+            let body = Body::parse(&save.body).unwrap();
+            let blocks = body.decode_blocks(&save.body);
+            assert!(blocks.iter().all(|b| b.undecoded_ranges.is_empty()), "{dir}");
+            assert!(body.write(&save.body, &blocks).unwrap() == save.body, "{dir}: no-op re-encode");
+
+            let quests = blocks.iter().find(|b| b.class_name == "QuestSaveData").unwrap();
+            for key in WITCH_QUESTS {
+                let quest = list(quests, "_questStateList").iter().find(|e| num(e, "_questKey") == Some(key));
+                assert_eq!(quest.and_then(|e| num(e, "_state")), Some(quest_state), "{dir}: quest {key}");
+            }
+
+            let npc = blocks
+                .iter()
+                .find(|b| b.class_name == "FieldNPCSaveData" && num(b, "_characterKey") == Some(DALIA));
+            let friendly = blocks.iter().find(|b| b.class_name == "FriendlySaveData").unwrap();
+            let trust = list(friendly, "_friendlyDataList")
+                .iter()
+                .find(|e| num(e, "_characterKey") == Some(DALIA))
+                .and_then(|e| num(child(e, "_levelData")?, "_exp"));
+            assert_eq!(trust, Some(100), "{dir}: trust");
+            let shared = |hero: usize| {
+                list(&list(friendly, "_playAbleAffinityDataList")[hero], "_affinityDataList")
+                    .iter()
+                    .find(|e| num(e, "_characterKey") == Some(DALIA))
+                    .and_then(|e| num(child(e, "_levelData")?, "_exp"))
+            };
+            assert_eq!(list(friendly, "_playAbleAffinityDataList").len(), 3, "{dir}");
+
+            let Some((state, party, affinity)) = expected else {
+                assert!(npc.is_none(), "{dir}: Dalia has no FieldNPCSaveData before the first flirt");
+                assert_eq!(shared(0), None, "{dir}");
+                continue;
+            };
+            let npc = npc.unwrap_or_else(|| panic!("{dir}: no FieldNPCSaveData for Dalia"));
+            assert_eq!(num(child(npc, "_friendly").unwrap(), "_exp"), Some(100), "{dir}: NPC trust");
+            let marital = list(npc, "_npcMaritialStateDataList");
+            let heroes: Vec<_> = marital.iter().filter_map(|e| num(e, "_playableCharacterKey")).collect();
+            assert_eq!(heroes, HEROES, "{dir}");
+            let states: Vec<_> = marital.iter().map(|e| num(e, "_maritalState")).collect();
+            assert_eq!(states, [Some(state), None, None], "{dir}");
+            let parties: Vec<_> = marital.iter().map(|e| num(e, "_isParty")).collect();
+            assert_eq!(parties, [party, None, None], "{dir}");
+            let npc_affinity: Vec<_> = list(npc, "_affinityList").iter().map(|e| num(e, "_exp")).collect();
+            assert_eq!(npc_affinity, [affinity, None, None], "{dir}");
+            assert_eq!([shared(0), shared(1), shared(2)], [affinity, None, None], "{dir}");
+        }
+    }
+
     /// Guards against the save-loader length-change crash
     /// (docs/save-loader-length-change-crash.md). A non-empty
     /// `_reviveQuestList` with no `01 01 01 01 01` trailer must decode (via the

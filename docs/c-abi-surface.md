@@ -203,46 +203,6 @@ int32_t crimson_faction_info_lookup_display_name(
   (their names sit at PALOC `(full_key << 32) | 0x30`; no hashed key's low 24
   bits are another row's key). Before 2026-11-28 only `get_entry` and
   `..._lookup_faction_key` did.
-
-### Marriage (2.04+)
-
-`crimson_characterinfo_lookup_marriageable(handle, character_key, uint8_t *out)`
-reads the character row's `_isMarriageable` flag. The relationship itself is in
-the save and needs no bridge beyond the block decoder.
-
-- **Where the flag is**: byte 24 of the fixed head of a `characterinfo` row,
-  after the key on 2.04–2.05.01 and after `[key][u32 row index]` on 2.06. The
-  game's row loader names `_isMarriageable` as the 25th field after
-  `_staticInfoIndex` (the order of its read-error messages), which is this byte
-  if the 24 before it are one byte each; `_isDisplayLevelForUI`, the next one,
-  is set on horses only, as expected. The byte is 0 or 1 on all 7,315 rows of
-  2.04, 2.04.08, 2.05, 2.05.01, 2.06 and 2.06.01, the same per character in
-  each, and none of the last 900 bytes of the 2.03 row matches it.
-- **Who has it**: 2,680 characters on 2.06.01 (2,621 base, 59 DLC-only),
-  2,093 men and 587 women, no animal and no row with `Child` in its name. The four witches are the
-  `_Store` rows (1002938 Areciel, 1002939 Elowen, 1002940 Bari, 1002941 Lyselia);
-  other rows with their names do not have it, nor do the 172 base rows of
-  `Faction_Graymane`. The flag is on the character row: many NPCs share one.
-- **Marital state**: `FieldNPCSaveData._npcMaritialStateDataList` (the game's
-  spelling) holds one `FieldNPCMaritialStateSaveData` per playable character,
-  `{_playableCharacterKey, _maritalState u8, _isParty}`, keys 1 Kliff, 4 Damiane,
-  6 Oongka. `NpcMaritalStateType` is 0 Single, 1 Dating, 2 Married, 3 Divorced:
-  the order the game registers the names in, and 2 is also what
-  `conditioninfo`'s `MaritalState(Married)` compares with. Every save seen so
-  far leaves the state absent (the default), so **a Dating or Married value has
-  not been observed in a save**; do not write one without a before / after pair.
-- **Trust and affinity are separate** in `FieldNPCSaveData`: `_friendly` is one
-  `ExperienceLevelSaveData` (trust, `_exp` 0–100 on every NPC seen), and
-  `_affinityList` (2.04+) holds three of them without a key, one per playable
-  character by the count; all are still absent-default. The marital state sits
-  on the NPC only: none of the 105 types in a 2.06.01 save has a spouse field on
-  the playable character's side.
-- **Not established**: what `_isParty` means (accompanying is a guess), which of
-  the three `_affinityList` entries belongs to which playable character, and
-  where a spouse's residence is stored. `conditioninfo.dlc_01` holds
-  `CheckTribe(Human) && CheckAffinityLevel(<Me>)>=3 && IsMarriageable() &&
-  CheckMaritalState(<Me>,Single)` and `Affinity()>=100`; which interaction uses
-  them was not traced.
 - **Groups**: 128 of 135 factions have a group; the 7 groups all have a name in
   every language (`faction.paloc`). Several factions share a group, so
   `..._lookup_display_name` is not unique; keep the internal name
@@ -287,6 +247,84 @@ the save and needs no bridge beyond the block decoder.
 - The faction bridge's six name functions keep their names and signatures;
   `src/c_abi/faction_info.rs` now spells them out instead of using
   `impl_name_only_bridge!`, because the handle also holds the group keys.
+
+### Marriage (2.04+)
+
+`crimson_characterinfo_lookup_marriageable(handle, character_key, uint8_t *out)`
+reads the character row's `_isMarriageable` flag. The relationship itself is in
+the save and needs no bridge beyond the block decoder.
+
+- **Where the flag is**: byte 24 of the fixed head of a `characterinfo` row,
+  after the key on 2.04–2.05.01 and after `[key][u32 row index]` on 2.06. The
+  game's row loader names `_isMarriageable` as the 25th field after
+  `_staticInfoIndex` (the order of its read-error messages), which is this byte
+  if the 24 before it are one byte each; `_isDisplayLevelForUI`, the next one,
+  is set on horses only, as expected. The byte is 0 or 1 on all 7,315 rows of
+  2.04, 2.04.08, 2.05, 2.05.01, 2.06 and 2.06.01, the same per character in
+  each, and none of the last 900 bytes of the 2.03 row matches it.
+- **Who has it**: 2,680 characters on 2.06.01 (2,621 base, 59 DLC-only),
+  2,093 men and 587 women, no animal and no row with `Child` in its name. The four witches are the
+  `_Store` rows (1002938 Areciel, 1002939 Elowen, 1002940 Bari, 1002941 Lyselia);
+  other rows with their names do not have it, nor do the 172 base rows of
+  `Faction_Graymane`. The flag is on the character row: many NPCs share one.
+- **Marital state**: `FieldNPCSaveData._npcMaritialStateDataList` (the game's
+  spelling) holds one `FieldNPCMaritialStateSaveData` per playable character,
+  `{_playableCharacterKey, _maritalState u8, _isParty}`, keys 1 Kliff, 4 Damiane,
+  6 Oongka, listed in the order 1, 6, 4. `NpcMaritalStateType` is 0 Single,
+  1 Dating, 2 Married, 3 Divorced: the order the game registers the names in.
+  Seven saves of one marriage (Kliff and Dalia, 4009; `2.06.01/marriage/` in the
+  private repo, `marriage_stages_fixture`) confirm 1 from the first flirt on, 2
+  after the wedding and 3 after the divorce. 0 is written as absent. `_isParty`
+  is 1 while the spouse travels along; the divorce, done while travelling, left
+  it at 1.
+- **A divorce** sets 3 and clears the hero's affinity (`_exp` and its daily
+  counters, in both copies); trust stays at 100. No item count outside placed
+  gimmicks changed (copper 270,079 and 74 gold bars before and after), nor any
+  bank field. The maintainer's CE table can hold item amounts, and whether it was
+  active was not recorded. Dalia was back at the tavern after it, but the game
+  offers no affinity interaction with a divorced NPC (seen in game, unedited save).
+- **Trust and affinity are separate** in `FieldNPCSaveData`: `_friendly` is one
+  `ExperienceLevelSaveData` (trust, `_exp` 0–100 on every NPC seen), and
+  `_affinityList` (2.04+) holds three of them without a key, in the order of the
+  marital list: entry 0 is Kliff's, 1 and 2 are Oongka's and Damiane's by that
+  order (no save with their affinity yet). Affinity is `_exp` 0–100; the first
+  flirt gave 20 and turned the state to Dating.
+- **Both are kept twice for a character with an entry in `FriendlySaveData`**:
+  trust in `_friendlyDataList`, affinity in
+  `_playAbleAffinityDataList[hero]._affinityDataList`, keyed by `_characterKey`
+  and with the same `_exp` as the NPC row (the daily counters are not all copied:
+  the gift counter is on the NPC row only). Writing one copy
+  alone leaves the two in disagreement; which one the game trusts is not known.
+  Dalia had no `FieldNPCSaveData` at all before the first flirt, only the
+  `FriendlySaveData` trust entry. 35 of the 234 NPC rows have such an entry.
+- **The marital state is on the NPC only.** No type in the married save has a
+  spouse field on the playable character's side, and no item left the inventory.
+- **The witches' romances stop for the length of the marriage.**
+  `Quest_Faction_Graymane_LoveStory_Bari`, `_Areciel` and `_Elowen` (1000854,
+  1000858, 1000859) and their six missions go from `_state` 2 to 3 with the
+  wedding and back to 2, with a new `_branchedTime`, with the divorce. State 3 is
+  therefore a suspended state, not a final one. The game did that at the
+  wedding and the divorce; whether it also does it on loading an edited save is
+  untested.
+- **Residence**: the spouse moved into Kliff's house by itself after the wedding
+  (seen in game by the maintainer), and no field in the save changed for it. The
+  only `_playerHouseList` entry (16969 `DefaultHouse_Lv3`, `_ownerCharacterKey` 1)
+  is the same in the first six saves, so with one house the residence seems to follow
+  from the owner. With two or more houses it is untested.
+- **What an editor may write** (the maintainer's decision, 2026-12-01): for an
+  ordinary NPC, Divorced back to no relationship, and nothing else. Make
+  `_maritalState` and `_isParty` absent on that hero's entry with
+  `crimson_save_set_scalar_fields_present_batch`; the divorce has already cleared
+  the affinity (`marriage_divorce_reset_fixture`). **Tried in the game**: the
+  edited save loads, Dalia can be flirted with, and the
+  save the game then wrote has Dating and affinity 20, like a first flirt
+  (`7-reset-courted-again`). A second wedding was not tried. Not offered: marrying (the game makes it
+  quick), ending a marriage (the game must resume the witches' quests), and any
+  state of a witch (1002938–1002941), whose romance is a quest line.
+- **Not traced**: `conditioninfo.dlc_01` holds
+  `CheckTribe(Human) && CheckAffinityLevel(<Me>)>=3 && IsMarriageable() &&
+  CheckMaritalState(<Me>,Single)` and `Affinity()>=100`; which interaction uses
+  them was not traced.
 
 ### Faction nodes: place names (2026-11-27)
 
