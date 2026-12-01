@@ -25,6 +25,41 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-01 — Marriage states confirmed from saves; a divorce can be reset
+
+The maintainer married Kliff to Dalia, travelled together and divorced, keeping a save at each
+stage. They are in `crimson-rs-private` (`saves/2.06.01/marriage/`, merged as `be3a166`, `f732de1` and `659ad1e`). This corrects the entry below, which had no save with a
+relationship.
+
+- **Confirmed:** Dating = 1 from the first flirt (affinity 20), Married = 2 after the wedding (affinity
+  100), Divorced = 3. `_isParty` is travelling together, and stayed set after a divorce made on the way. A
+  divorce clears the affinity in both copies and leaves trust at 100. `_affinityList` follows the marital list's order, Kliff first.
+- **New:** trust and affinity are kept a second time in `FriendlySaveData`, keyed by `_characterKey`, for
+  35 of the 234 NPC rows. Dalia had no `FieldNPCSaveData` before the first flirt.
+- **Side effect:** three witch romance quests (Bari, Areciel, Elowen) and their missions go from state 2 to
+  3 with the wedding and back to 2 with the divorce, so state 3 is a suspension. No inventory item, house
+  entry or playable-side field changed with either.
+- **Residence:** the spouse moved into Kliff's only house without any field changing for it, so it seems to
+  follow from the house's owner.
+- **Not established:** the residence with several houses, and which of the two affinity copies the game
+  reads. Damiane's and Oongka's affinity slots follow from
+  the order alone.
+- **Editing (the maintainer's decision):** offer Divorced → no relationship for ordinary NPCs only. No
+  marrying, no ending a marriage, nothing on the four witches ("Marriage" in
+  [`c-abi-surface.md`](c-abi-surface.md)). The existing batch call does it. Tried in the game: the edited save loads and
+  Dalia can be courted again (Dating, affinity 20). A second wedding was not tried.
+- **Seen with it:** a second NPC, "Stranger" (4012 `NHW_MiddleCitizen_4012`), was in the tavern after the
+  reset. It stands there in the unedited divorced save too, with Dalia, so the edit did not cause it. The
+  maintainer did not see it at the counter in the married save. Its save record exists only after talking
+  to it. Why it is there (a stand-in, the time of day) was not traced.
+- **Without the reset:** in the unedited divorced save Dalia is at the tavern and offers no affinity
+  interaction.
+- **Docs:** the Marriage section had been inserted inside the faction section in #134; it now follows it.
+- **Code:** tests only, `marriage_stages_fixture` and `marriage_divorce_reset_fixture` (both skip without
+  the private repo).
+- **Tests:** 453 passed, 48 ignored (+2); strict clippy clean.
+- **CrimsonAtomtic:** nothing to vendor. Show the state; write only the reset above.
+
 ## 2026-12-01 — Marriageable characters through the C ABI
 
 The maintainer asked whether the 2.04 romance system can be read: current marriages, and who can be
