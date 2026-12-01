@@ -262,6 +262,10 @@ pub struct CrimsonItemInfoHandle {
     /// hash) per item key. Items with no icon list aren't inserted —
     /// the lookup returns `NOT_FOUND` instead of writing 0.
     icon_path_by_key: HashMap<u32, u32>,
+    /// Every `item_icon_list` entry per item key, in list order, as
+    /// `(icon_path hash, gimmick_state_list length)`. Every item has a
+    /// row here; an item without icons has an empty list.
+    icons_by_key: HashMap<u32, Vec<(u32, u32)>>,
     /// Per-item `look_detail_mission_info` (a `MissionKey` u32). Only
     /// items with a non-zero value are inserted — that maps cleanly to
     /// the editor's "does this artifact item belong to a catalog
@@ -361,6 +365,7 @@ impl CrimsonItemInfoHandle {
         let mut entries: Vec<(u32, String)> = Vec::new();
         let mut max_stack_by_key: HashMap<u32, u64> = HashMap::new();
         let mut icon_path_by_key: HashMap<u32, u32> = HashMap::new();
+        let mut icons_by_key: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         let mut look_detail_mission_by_key: HashMap<u32, u32> = HashMap::new();
         let mut socket_caps_by_key: HashMap<u32, (u8, u8)> = HashMap::new();
         let mut socket_allowed_gems_by_key: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -434,6 +439,14 @@ impl CrimsonItemInfoHandle {
                     icon_path_by_key.insert(item.key.0, hash);
                 }
             }
+            icons_by_key.insert(
+                item.key.0,
+                item.item_icon_list
+                    .items
+                    .iter()
+                    .map(|ic| (ic.icon_path.0, ic.gimmick_state_list.items.len() as u32))
+                    .collect(),
+            );
             // 0 means "no associated mission" and is the overwhelming
             // majority case (vanilla items / weapons / consumables).
             // Skip those so the lookup's NOT_FOUND signal is meaningful.
@@ -511,6 +524,7 @@ impl CrimsonItemInfoHandle {
             by_key,
             max_stack_by_key,
             icon_path_by_key,
+            icons_by_key,
             look_detail_mission_by_key,
             artifact_by_mission,
             socket_caps_by_key,
@@ -771,6 +785,81 @@ pub unsafe extern "C" fn crimson_iteminfo_lookup_icon_path_hash(
             return error::NOT_FOUND;
         };
         unsafe { *out_hash = *hash };
+        error::OK
+    }))
+    .unwrap_or(error::PANIC)
+}
+
+/// Number of entries in `item_key`'s `item_icon_list`. Both loaders fill the
+/// list. An item without icons returns `OK` with `*out_count = 0`.
+///
+/// Returns `NOT_FOUND` when `item_key` is missing from iteminfo.
+///
+/// # Safety
+/// `handle` and `out_count` must be non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crimson_iteminfo_icon_count(
+    handle: *const CrimsonItemInfoHandle,
+    item_key: u32,
+    out_count: *mut u32,
+) -> i32 {
+    if handle.is_null() || out_count.is_null() {
+        return error::NULL_ARG;
+    }
+    unsafe { *out_count = 0 };
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        let Some(list) = h.icons_by_key.get(&item_key) else {
+            return error::NOT_FOUND;
+        };
+        unsafe { *out_count = list.len() as u32 };
+        error::OK
+    }))
+    .unwrap_or(error::PANIC)
+}
+
+/// Read entry `idx` of `item_key`'s `item_icon_list`, in list order.
+///
+/// `*out_hash` receives the entry's `icon_path` (a `StringInfoKey` hash, as
+/// in [`crimson_iteminfo_lookup_icon_path_hash`]; 0 is passed through) and
+/// `*out_gimmick_state_count` the length of its `gimmick_state_list`: 0 for
+/// an icon not tied to a gimmick state. Entry 0 is not always that one: a
+/// lantern lists its lit icon first. The table does not say whether the
+/// texture exists in the archives.
+///
+/// Returns `NOT_FOUND` when `item_key` is missing from iteminfo,
+/// `OUT_OF_RANGE` when `idx >= icon_count(item_key)`, `OK` otherwise. Both
+/// outputs are 0 unless `OK`.
+///
+/// # Safety
+/// `handle`, `out_hash` and `out_gimmick_state_count` must be non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crimson_iteminfo_icon_at(
+    handle: *const CrimsonItemInfoHandle,
+    item_key: u32,
+    idx: u32,
+    out_hash: *mut u32,
+    out_gimmick_state_count: *mut u32,
+) -> i32 {
+    if handle.is_null() || out_hash.is_null() || out_gimmick_state_count.is_null() {
+        return error::NULL_ARG;
+    }
+    unsafe {
+        *out_hash = 0;
+        *out_gimmick_state_count = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        let Some(list) = h.icons_by_key.get(&item_key) else {
+            return error::NOT_FOUND;
+        };
+        let Some(&(hash, states)) = list.get(idx as usize) else {
+            return error::OUT_OF_RANGE;
+        };
+        unsafe {
+            *out_hash = hash;
+            *out_gimmick_state_count = states;
+        }
         error::OK
     }))
     .unwrap_or(error::PANIC)
@@ -1563,6 +1652,79 @@ mod tests {
         unsafe { crimson_iteminfo_free(handle) };
         // free(null) is a no-op.
         unsafe { crimson_iteminfo_free(ptr::null_mut()) };
+    }
+
+    fn icon_count(h: *const CrimsonItemInfoHandle, key: u32) -> (i32, u32) {
+        let mut n = u32::MAX;
+        let rc = unsafe { crimson_iteminfo_icon_count(h, key, &mut n) };
+        (rc, n)
+    }
+
+    fn icon_at(h: *const CrimsonItemInfoHandle, key: u32, idx: u32) -> (i32, u32, u32) {
+        let (mut hash, mut states) = (u32::MAX, u32::MAX);
+        let rc = unsafe { crimson_iteminfo_icon_at(h, key, idx, &mut hash, &mut states) };
+        (rc, hash, states)
+    }
+
+    #[test]
+    fn c_abi_iteminfo_icons_contract() {
+        let mut h = CrimsonItemInfoHandle::from_bytes(&[]).unwrap();
+        h.icons_by_key.insert(1, vec![(0x11, 2), (0x22, 0)]);
+        h.icons_by_key.insert(2, Vec::new());
+        let p: *const CrimsonItemInfoHandle = &h;
+        assert_eq!(icon_count(p, 1), (error::OK, 2));
+        assert_eq!(icon_at(p, 1, 0), (error::OK, 0x11, 2));
+        assert_eq!(icon_at(p, 1, 1), (error::OK, 0x22, 0));
+        assert_eq!(icon_at(p, 1, 2), (error::OUT_OF_RANGE, 0, 0));
+        assert_eq!(icon_count(p, 2), (error::OK, 0));
+        assert_eq!(icon_at(p, 2, 0), (error::OUT_OF_RANGE, 0, 0));
+        assert_eq!(icon_count(p, 3), (error::NOT_FOUND, 0));
+        assert_eq!(icon_at(p, 3, 0), (error::NOT_FOUND, 0, 0));
+
+        let mut v = 0u32;
+        let mut w = 0u32;
+        unsafe {
+            assert_eq!(crimson_iteminfo_icon_count(ptr::null(), 1, &mut v), error::NULL_ARG);
+            assert_eq!(crimson_iteminfo_icon_count(p, 1, ptr::null_mut()), error::NULL_ARG);
+            assert_eq!(crimson_iteminfo_icon_at(ptr::null(), 1, 0, &mut v, &mut w), error::NULL_ARG);
+            assert_eq!(crimson_iteminfo_icon_at(p, 1, 0, ptr::null_mut(), &mut w), error::NULL_ARG);
+            assert_eq!(crimson_iteminfo_icon_at(p, 1, 0, &mut v, ptr::null_mut()), error::NULL_ARG);
+        }
+    }
+
+    /// Both loaders report every `item_icon_list` entry the parser reads, and
+    /// entry 0 is what `lookup_icon_path_hash` returns.
+    #[test]
+    fn c_abi_iteminfo_icons_live() {
+        let Some(pamt_path) = find_pamt_for_iteminfo() else {
+            eprintln!("skipping c_abi_iteminfo_icons_live: no 0008/0.pamt in game install");
+            return;
+        };
+        let pamt = CString::new(pamt_path.to_str().unwrap()).unwrap();
+        let body = extract_iteminfo_bytes(pamt.as_c_str());
+        let header = extract_iteminfo_header(pamt.as_c_str());
+        let items = crate::item_info::parse_iteminfo_with_header(&body, &header).unwrap();
+        let body_only = CrimsonItemInfoHandle::from_bytes(&body).unwrap();
+        let with_header = CrimsonItemInfoHandle::from_parts(&body, Some(&header)).unwrap();
+        for h in [&body_only, &with_header] {
+            let p: *const CrimsonItemInfoHandle = h;
+            let mut multi = 0;
+            for item in &items {
+                let (key, list) = (item.key.0, &item.item_icon_list.items);
+                assert_eq!(icon_count(p, key), (error::OK, list.len() as u32), "item {key}");
+                for (i, ic) in list.iter().enumerate() {
+                    let states = ic.gimmick_state_list.items.len() as u32;
+                    assert_eq!(icon_at(p, key, i as u32), (error::OK, ic.icon_path.0, states), "item {key}");
+                }
+                assert_eq!(icon_at(p, key, list.len() as u32), (error::OUT_OF_RANGE, 0, 0), "item {key}");
+                let mut first = 0;
+                unsafe { crimson_iteminfo_lookup_icon_path_hash(p, key, &mut first) };
+                assert_eq!(first, list.first().map_or(0, |ic| ic.icon_path.0), "item {key}");
+                multi += usize::from(list.len() > 1);
+            }
+            assert!(multi > 0, "no item has more than one icon");
+            assert_eq!(icon_count(p, u32::MAX), (error::NOT_FOUND, 0));
+        }
     }
 
     #[test]

@@ -560,6 +560,7 @@ src/
     ├── paver.rs             # crimson_paver_read_from_file/_bytes (game-install version stamp)
     │                         # + crimson_parser_target_gamedata_major/_minor, _compatible_gamedata_minors, _min_gamedata_patch
     ├── iteminfo.rs          # ItemKey → string_key / max_stack / icon_path_hash /
+                             #   icon_count/_at (every item_icon_list entry) /
                              #   look_detail_mission_info (item→challenge) +
                              #   artifact_for_mission (challenge→artifact reverse, 1:1) /
                              #   socket_caps (use_socket + valid_count) +
@@ -685,7 +686,7 @@ consumes it.
 
 <!-- symbol-index:start -->
 
-Every exported `crimson_*` function, 373 in all, grouped by source file, with the first line
+Every exported `crimson_*` function, 375 in all, grouped by source file, with the first line
 of its rustdoc. `repo_doc_budget::c_abi_surface_lists_every_symbol` fails when a symbol is
 missing from this file, so add a line here (or a mention above) with any new export.
 
@@ -901,6 +902,8 @@ missing from this file, so add a line here (or a mention above) with any new exp
 - `crimson_iteminfo_entry_count` — Total number of items in the loaded `iteminfo.pabgb`.
 - `crimson_iteminfo_lookup_string_key` — Look up the `string_key` for a given `ItemKey (u32)` and write it into `buf` (NUL-terminated UTF-8).
 - `crimson_iteminfo_lookup_icon_path_hash` — Look up the first `item_icon_list[0].icon_path` for a given `ItemKey (u32)` and write the resulting `StringInfoKey` (u32 hash) into `*out_…
+- `crimson_iteminfo_icon_count` — Number of entries in `item_key`'s `item_icon_list`.
+- `crimson_iteminfo_icon_at` — Read entry `idx` of `item_key`'s `item_icon_list`, in list order.
 - `crimson_iteminfo_lookup_max_stack` — Look up the `max_stack_count` for a given `ItemKey (u32)` and write it into `*out_max_stack`.
 - `crimson_iteminfo_lookup_look_detail_mission_info` — Look up the `look_detail_mission_info` (a `MissionKey` u32) for a given `ItemKey (u32)` and write it into `*out_mission_key`.
 - `crimson_iteminfo_lookup_artifact_for_mission` — Reverse of [`crimson_iteminfo_lookup_look_detail_mission_info`]: given a `MissionKey (u32)`, return the `ItemKey (u32)` of the artifact wh…
