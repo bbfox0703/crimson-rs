@@ -25,6 +25,38 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-01 — Crimson Desert 2.06.01: content only
+
+Paver `2/6/1`, build `0x79e93f75`, `dlc_01` revision 12, Steam build 27031466 (2026-11-30). No parser
+code changed, and `PARSER_MIN_GAMEDATA_PATCH` stays 0: a 2.06 install reads the same.
+
+- **How it was checked:** the 2.06.01 tables and English PALOC are archived and compared with 2.06 file
+  by file. 482 of 497 static-info files are byte-identical, `skill` among them; the other 15 were
+  compared row by row (list in [`validated-patches.md`](validated-patches.md)). iteminfo round-trips
+  byte-identically, base (7,068) and `dlc_01` (8,218).
+- **The one red test:** `live_pair_roundtrip` pins the stringinfo row count, 33,855 → 33,860. The five
+  new rows are the lantern's strings; every row parsed and the pair round-trips.
+- **Content:** item 1007080 `PS_Portal_Lantern` got a new model and icons, and its entitlement text
+  changed from "PlayStation Portal Exclusive Bonus" to "Grotevant Lantern". Eleven vehicle characters
+  (twelve in the DLC) flip one byte at row offset 63; its meaning was not looked into. CE item IDs, item
+  names in all 15 languages and `ce_item_data.tsv` are unchanged, and `update_ce_table.py` found nothing
+  to move in the CE table.
+- **Keys:** the CE dump holds base and DLC in one list, 8,382 lines. The first 8,379 equal the header
+  order; the last three (70340603, 1015379660, 2420407230) lie past the array end and are in no header.
+  The repo keeps `keys.txt` as the base segment (unchanged) plus `keys-2.06.01.txt` and
+  `keys-2.06.01-dlc_01.txt`. Of the 65 tables in `gamedata-keys-2.06.01/` only `stringinfo` and
+  `stringinfo.dlc_01` differ from 2.06.
+- **CE table stamp:** an unchanged table gave no sign that it had been checked. `update_ce_table.py` now
+  overwrites the first record on every run with the game version from `meta/0.paver` and the date
+  (`… game ver. 2.06.01 (checked 2026-12-01) …`), and running it is a standard step of the runbook
+  even when nothing moved. The stamp covers the item data; AOBs are not checked.
+- **Saves:** `slot2`, written on 2.06.01, has the schema of the 2.06 `slot1` (105 types) and decodes with
+  no undecoded range.
+- **Tests:** 448 passed, 48 ignored, with the live 2.06.01 install.
+- **Not established:** why the dumper ran past the end. Its stop is a null object pointer at `+0x20`, so
+  those three slots had a non-null one; the game was not running to look at them.
+- **CrimsonAtomtic:** nothing to do. No API or behaviour change, and the version gate already passes 2.06.01.
+
 ## 2026-11-29 — Python goes through uv
 
 The maintainer removed the global Python from one PC (the `X:` one); `uv` manages every Python
