@@ -50,6 +50,8 @@ pub struct CrimsonCharacterInfoHandle {
     entries: Vec<(u32, String)>,
     /// `CharacterKey → FactionKey` (0 = the row has no faction).
     faction_by_key: HashMap<u32, u32>,
+    /// Row keys whose `_isMarriageable` flag is set.
+    marriageable: std::collections::HashSet<u32>,
     /// Base table or which merged DLC, per entry.
     sources: EntrySources,
 }
@@ -75,6 +77,7 @@ impl CrimsonCharacterInfoHandle {
             by_key: HashMap::new(),
             entries: Vec::new(),
             faction_by_key: HashMap::new(),
+            marriageable: Default::default(),
             sources: EntrySources::default(),
         };
         h.absorb(data, header, 0);
@@ -92,6 +95,9 @@ impl CrimsonCharacterInfoHandle {
             if let std::collections::hash_map::Entry::Vacant(v) = self.by_key.entry(e.key) {
                 v.insert(e.name.clone());
                 self.faction_by_key.insert(e.key, e.faction_key);
+                if e.marriageable {
+                    self.marriageable.insert(e.key);
+                }
                 self.entries.push((e.key, e.name));
                 self.sources.push(source);
                 added += 1;
@@ -405,6 +411,43 @@ pub unsafe extern "C" fn crimson_characterinfo_faction_member_count(
         let h = unsafe { &*handle };
         let n = h.faction_by_key.values().filter(|&&f| f == faction_key).count();
         unsafe { *out_count = n as u32 };
+        error::OK
+    }))
+    .unwrap_or(error::PANIC)
+}
+
+// ── Marriage ───────────────────────────────────────────────────────────────
+
+/// Whether `character_key`'s row has the `_isMarriageable` flag, which the
+/// DLC's romance system checks: 1 or 0 in `*out_marriageable`. The flag is on
+/// the character row; several NPCs in the world can share one. The marital
+/// state of an NPC is in the save, per playable character
+/// (`FieldNPCSaveData._npcMaritialStateDataList`).
+///
+/// The key is matched as given first, then with the save-side cat-byte
+/// stripped, as [`crimson_characterinfo_lookup_string_key`] does.
+///
+/// Returns `NOT_FOUND` when the character is not in the table (then
+/// `*out_marriageable` is 0), `NULL_ARG` for a null pointer.
+///
+/// # Safety
+/// `handle` must be live; `out_marriageable` must be non-null and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crimson_characterinfo_lookup_marriageable(
+    handle: *const CrimsonCharacterInfoHandle,
+    character_key: u32,
+    out_marriageable: *mut u8,
+) -> i32 {
+    if handle.is_null() || out_marriageable.is_null() {
+        return error::NULL_ARG;
+    }
+    unsafe { *out_marriageable = 0 };
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = unsafe { &*handle };
+        let Some(key) = h.resolve_key(character_key) else {
+            return error::NOT_FOUND;
+        };
+        unsafe { *out_marriageable = u8::from(h.marriageable.contains(&key)) };
         error::OK
     }))
     .unwrap_or(error::PANIC)
@@ -1012,6 +1055,21 @@ mod tests {
         assert_eq!(members(1_000_000), 172); // Faction_Graymane
         assert_eq!(
             unsafe { crimson_characterinfo_lookup_faction_key(cinfo_h, 1, ptr::null_mut()) },
+            error::NULL_ARG
+        );
+
+        // ── _isMarriageable ─────────────────────────────────────────
+        let marriageable = |key: u32| {
+            let mut out = u8::MAX;
+            let rc = unsafe { crimson_characterinfo_lookup_marriageable(cinfo_h, key, &mut out) };
+            (rc, out)
+        };
+        assert_eq!(marriageable(1), (error::OK, 0)); // Kliff
+        assert_eq!(marriageable(1_002_939), (error::OK, 1)); // Elowen
+        assert_eq!(marriageable(0x0a00_0000 | 3_117), (error::OK, 1)); // a save cat-byte
+        assert_eq!(marriageable(0x00FF_FFFE), (error::NOT_FOUND, 0));
+        assert_eq!(
+            unsafe { crimson_characterinfo_lookup_marriageable(cinfo_h, 1, ptr::null_mut()) },
             error::NULL_ARG
         );
 
@@ -8024,6 +8082,11 @@ mod dlc_tests {
         );
         eprintln!("dlc_01 merge: +{added} characters");
         assert!(added >= 200, "added {added} DLC characters");
+        let handle = unsafe { &*ch };
+        let dlc_marriageable =
+            handle.entries[base as usize..].iter().filter(|(k, _)| handle.marriageable.contains(k)).count();
+        eprintln!("dlc_01 merge: {dlc_marriageable} of them marriageable");
+        assert!(dlc_marriageable > 0, "no DLC character is marriageable");
         assert_eq!(unsafe { crimson_characterinfo_lookup_faction_key(ch, SATYR, &mut f) }, error::OK);
         assert_eq!(f, SATYROS);
         assert_eq!(unsafe { crimson_characterinfo_faction_member_count(ch, SATYROS, &mut members) }, error::OK);
