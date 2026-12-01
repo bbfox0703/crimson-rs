@@ -203,6 +203,46 @@ int32_t crimson_faction_info_lookup_display_name(
   (their names sit at PALOC `(full_key << 32) | 0x30`; no hashed key's low 24
   bits are another row's key). Before 2026-11-28 only `get_entry` and
   `..._lookup_faction_key` did.
+
+### Marriage (2.04+)
+
+`crimson_characterinfo_lookup_marriageable(handle, character_key, uint8_t *out)`
+reads the character row's `_isMarriageable` flag. The relationship itself is in
+the save and needs no bridge beyond the block decoder.
+
+- **Where the flag is**: byte 24 of the fixed head of a `characterinfo` row,
+  after the key on 2.04–2.05.01 and after `[key][u32 row index]` on 2.06. The
+  game's row loader names `_isMarriageable` as the 25th field after
+  `_staticInfoIndex` (the order of its read-error messages), which is this byte
+  if the 24 before it are one byte each; `_isDisplayLevelForUI`, the next one,
+  is set on horses only, as expected. The byte is 0 or 1 on all 7,315 rows of
+  2.04, 2.04.08, 2.05, 2.05.01, 2.06 and 2.06.01, the same per character in
+  each, and none of the last 900 bytes of the 2.03 row matches it.
+- **Who has it**: 2,680 characters on 2.06.01 (2,621 base, 59 DLC-only),
+  2,093 men and 587 women, no animal and no row with `Child` in its name. The four witches are the
+  `_Store` rows (1002938 Areciel, 1002939 Elowen, 1002940 Bari, 1002941 Lyselia);
+  other rows with their names do not have it, nor do the 172 base rows of
+  `Faction_Graymane`. The flag is on the character row: many NPCs share one.
+- **Marital state**: `FieldNPCSaveData._npcMaritialStateDataList` (the game's
+  spelling) holds one `FieldNPCMaritialStateSaveData` per playable character,
+  `{_playableCharacterKey, _maritalState u8, _isParty}`, keys 1 Kliff, 4 Damiane,
+  6 Oongka. `NpcMaritalStateType` is 0 Single, 1 Dating, 2 Married, 3 Divorced:
+  the order the game registers the names in, and 2 is also what
+  `conditioninfo`'s `MaritalState(Married)` compares with. Every save seen so
+  far leaves the state absent (the default), so **a Dating or Married value has
+  not been observed in a save**; do not write one without a before / after pair.
+- **Trust and affinity are separate** in `FieldNPCSaveData`: `_friendly` is one
+  `ExperienceLevelSaveData` (trust, `_exp` 0–100 on every NPC seen), and
+  `_affinityList` (2.04+) holds three of them without a key, one per playable
+  character by the count; all are still absent-default. The marital state sits
+  on the NPC only: none of the 105 types in a 2.06.01 save has a spouse field on
+  the playable character's side.
+- **Not established**: what `_isParty` means (accompanying is a guess), which of
+  the three `_affinityList` entries belongs to which playable character, and
+  where a spouse's residence is stored. `conditioninfo.dlc_01` holds
+  `CheckTribe(Human) && CheckAffinityLevel(<Me>)>=3 && IsMarriageable() &&
+  CheckMaritalState(<Me>,Single)` and `Affinity()>=100`; which interaction uses
+  them was not traced.
 - **Groups**: 128 of 135 factions have a group; the 7 groups all have a name in
   every language (`faction.paloc`). Several factions share a group, so
   `..._lookup_display_name` is not unique; keep the internal name
@@ -686,7 +726,7 @@ consumes it.
 
 <!-- symbol-index:start -->
 
-Every exported `crimson_*` function, 375 in all, grouped by source file, with the first line
+Every exported `crimson_*` function, 376 in all, grouped by source file, with the first line
 of its rustdoc. `repo_doc_budget::c_abi_surface_lists_every_symbol` fails when a symbol is
 missing from this file, so add a line here (or a mention above) with any new export.
 
@@ -706,6 +746,7 @@ missing from this file, so add a line here (or a mention above) with any new exp
 - `crimson_characterinfo_entry_source` — Where entry `idx` came from: 0 = the base table, `n` = the `n`-th DLC merged with [`crimson_characterinfo_merge_dlc_from_bytes`].
 - `crimson_characterinfo_lookup_faction_key` — The `FactionKey` of `character_key`'s row — the `faction` table key the character belongs to, which the save does not record (see `src/cha…
 - `crimson_characterinfo_faction_member_count` — How many characters belong to `faction_key` (rows whose `FactionKey` equals it).
+- `crimson_characterinfo_lookup_marriageable` — Whether `character_key`'s row has the `_isMarriageable` flag, which the DLC's romance system checks: 1 or 0 in `*out_marriageable`.
 - `crimson_characterinfo_lookup_display_name` — One-shot display name resolution: `CharacterKey → PALOC at `(row_key << 32) | lo32_namespace` → localized string`, where `row_key` is the…
 - `crimson_characterinfo_get_entry` — Get the `(character_key, internal_name)` pair at insertion index `idx`.
 - `crimson_characterinfo_resolve_portrait` — Resolve a `CharacterKey` to the best-matching NPC portrait DDS path in a single call.

@@ -25,6 +25,30 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-01 — Marriageable characters through the C ABI
+
+The maintainer asked whether the 2.04 romance system can be read: current marriages, and who can be
+married. Both can; only the second needed code.
+
+- **New:** `crimson_characterinfo_lookup_marriageable` (`_isMarriageable`, one byte of the characterinfo
+  row's fixed head; `MARRIAGEABLE_AT`). Merged DLC rows are included. Additive.
+- **How the byte was pinned:** the order of the loader's read-error messages in the 2.06.01 executable
+  puts `_isMarriageable` 25th after `_staticInfoIndex`, and the byte there is a bool on every row, the same
+  per character in all six versions from 2.04 to 2.06.01. It is set on humans and orcs plus one dwarf row,
+  on no row named `Child`, and on the four witches' `_Store` rows.
+- **Measured (2.06.01):** 2,680 characters (2,621 base, 59 DLC-only), all with a PALOC name (396 distinct).
+  No base `Faction_Graymane` row has it. Of the 233 NPCs in one live save, 134 have a marriageable row.
+- **Marital state:** already decodable, `FieldNPCSaveData._npcMaritialStateDataList`, one entry per
+  playable character ("Marriage" in [`c-abi-surface.md`](c-abi-surface.md)). Single 0 / Dating 1 /
+  Married 2 / Divorced 3 is the order the game registers the names in; only Married = 2 has a second
+  source, the condition `MaritalState(Married)`.
+- **Not established:** no save with a relationship exists yet, so no value but the absent default was
+  seen. `_isParty`, the order of the `_affinityList` entries and the spouse's residence were not traced,
+  nor which interaction uses the marriage conditions.
+- **Tests:** 451 passed, 48 ignored (+1), with the live 2.06.01 install; strict clippy clean.
+- **CrimsonAtomtic:** re-vendor to use it. Show the state if wanted, but do not write it before a before /
+  after pair of saves confirms the values.
+
 ## 2026-12-01 — Every item icon through the C ABI
 
 Asked for by CrimsonAtomtic. 2.06.01 gives 1007080 `PS_Portal_Lantern` three icons (lit, auto, default),

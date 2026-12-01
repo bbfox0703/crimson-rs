@@ -46,6 +46,14 @@
 //! The value is a `faction` key or 0 on every row. The save does not record
 //! an NPC's faction; this table is the source.
 //!
+//! ## `_isMarriageable`
+//!
+//! One byte, 1 on the characters the DLC's romance system accepts: byte
+//! [`MARRIAGEABLE_AT`] of the fixed head, counted after the key in the
+//! pre-2.06 layout and after `[key][u32 row index]` in the 2.06 one. The save
+//! holds the marital state itself
+//! (`FieldNPCSaveData._npcMaritialStateDataList`).
+//!
 //! 2.06 also inlined anonymous conditions in this row as `01` + compiled
 //! bytecode ("Inlined conditions (2.06)" in `scripts/CLAUDE.md`); nothing
 //! here reads past the fixed head, so that does not affect this parser.
@@ -75,17 +83,27 @@ pub struct CharacterInfoEntry {
     /// The character's `FactionKey` (a `faction` row key), 0 when it has none
     /// or the row is too short to hold the field.
     pub faction_key: u32,
+    /// The character's `_isMarriageable` flag; false when the row is too short
+    /// to hold the field.
+    pub marriageable: bool,
 }
 
 /// Where `FactionKey` sits in a pre-2.06 row: bytes after the row key.
 pub const FACTION_AT_PRE_2_06: usize = 149;
 /// Where `FactionKey` sits on 2.06: bytes after the row's `[key][u32 index]`.
 pub const FACTION_AT_2_06: usize = 151;
+/// Where `_isMarriageable` sits: bytes after the row key (pre-2.06) or after
+/// the row's `[key][u32 index]` (2.06).
+pub const MARRIAGEABLE_AT: usize = 24;
 
 fn read_faction(rest: &[u8], at: usize) -> u32 {
     rest.get(at..at + 4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .unwrap_or(0)
+}
+
+fn read_marriageable(rest: &[u8]) -> bool {
+    rest.get(MARRIAGEABLE_AT) == Some(&1)
 }
 
 /// 2.06+: row names live in the `.staticinfoheader`, not in the body. With
@@ -104,6 +122,7 @@ pub fn parse_character_info_lossy_with_header(data: &[u8], header: &[u8]) -> Vec
                 key: r.key as u32,
                 name: r.name.to_owned(),
                 faction_key: read_faction(row.rest, FACTION_AT_2_06),
+                marriageable: read_marriageable(row.rest),
             })
         })
         .collect()
@@ -124,6 +143,7 @@ pub fn parse_character_info_lossy(data: &[u8]) -> Vec<CharacterInfoEntry> {
             key: head.key,
             name: head.name.to_owned(),
             faction_key: read_faction(&data[start + head.body_at..], FACTION_AT_PRE_2_06),
+            marriageable: read_marriageable(&data[start + head.body_at..]),
         });
         cursor = start + head.body_at;
     }
@@ -208,6 +228,29 @@ mod tests {
         (1_000_173, 0),         // MainVehicle: none
     ];
 
+    /// (CharacterKey, `_isMarriageable`) pairs the table must hold.
+    const KNOWN_MARRIAGEABLE: &[(u32, bool)] = &[
+        (1, false),         // Kliff
+        (1_002_938, true),  // NHW_Unique_power_Witch_Store (Areciel)
+        (1_002_939, true),  // NHW_Unique_Wisdom_Witch_Store (Elowen)
+        (1_002_940, true),  // NHW_Unique_Goodness_Witch_Store (Bari)
+        (1_002_941, true),  // NHW_Unique_Modesty_Witch_Store (Lyselia)
+        (1_001_369, false), // NHW_Unique_power_Witch_1
+        (3_117, true),      // NHM_Citizen_3117
+        (3_189, false),     // NHM_Child_Citizen_3189
+        (704, false),       // NHM_Unique_Carl_704, a Greymane
+        (1_000_173, false), // MainVehicle
+    ];
+
+    #[test]
+    fn marriageable_reads_one_byte() {
+        let mut rest = vec![0u8; MARRIAGEABLE_AT + 1];
+        assert!(!read_marriageable(&rest));
+        rest[MARRIAGEABLE_AT] = 1;
+        assert!(read_marriageable(&rest));
+        assert!(!read_marriageable(&rest[..MARRIAGEABLE_AT]));
+    }
+
     fn find_characterinfo_bytes() -> Option<Vec<u8>> {
         gamedata_layout::extract_bin(&gamedata_layout::body("characterinfo"))
     }
@@ -247,6 +290,23 @@ mod tests {
         for &(key, expected) in KNOWN_FACTION {
             assert_eq!(faction.get(&key).copied(), Some(expected), "CharacterKey {key} faction");
         }
+        let marriageable: std::collections::HashMap<u32, bool> =
+            entries.iter().map(|e| (e.key, e.marriageable)).collect();
+        for &(key, expected) in KNOWN_MARRIAGEABLE {
+            assert_eq!(marriageable.get(&key).copied(), Some(expected), "CharacterKey {key} marriageable");
+        }
+        // The flag is a bool on every row, and no child has it; a shifted head
+        // would break one or the other.
+        let header = find_characterinfo_header();
+        let (_, width, rows) = crate::binary::static_header::detect_named_pair(&header, &data).unwrap();
+        for r in &rows {
+            let rest = crate::binary::static_header::read_body_row(&data[r.range()], width).unwrap().rest;
+            assert!(rest[MARRIAGEABLE_AT] <= 1, "{}: _isMarriageable is {}", r.name, rest[MARRIAGEABLE_AT]);
+        }
+        let flagged = entries.iter().filter(|e| e.marriageable).count();
+        println!("marriageable: {flagged} of {}", entries.len());
+        assert!((2_000..4_000).contains(&flagged), "{flagged} marriageable characters");
+        assert!(entries.iter().all(|e| !(e.marriageable && e.name.contains("_Child_"))));
         for &key in KNOWN_LO24 {
             assert!(
                 by_key.contains_key(&key),
