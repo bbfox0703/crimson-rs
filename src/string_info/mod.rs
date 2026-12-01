@@ -574,8 +574,8 @@ mod tests {
 
         assert_eq!(
             parsed.entries.len(),
-            33_855,
-            "expected 33,855 rows in 2.06 (33,910 in 2.05, 33,890 in 2.04.08, 33,888 in 2.04.03, 31,812 in 2.03)"
+            33_860,
+            "expected 33,860 rows in 2.06.01 (33,855 in 2.06, 33,910 in 2.05, 33,890 in 2.04.08, 33,888 in 2.04.03, 31,812 in 2.03)"
         );
 
         // Byte-identical round-trip.

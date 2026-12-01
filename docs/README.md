@@ -5,7 +5,7 @@ session needs first, because it is loaded on every turn; **a new document gets i
 
 Active reference:
 - [`docs/dev-log.md`](dev-log.md) — **What shipped**: append-only, newest-first history per merged PR (why, what was measured, what is not established). Read it when asking when or why something changed, or after a `git pull` from the other PC.
-- [`docs/validated-patches.md`](validated-patches.md) — Per-patch table (1.03 → 2.06): item counts, parse status, each drift and how it was pinned; the ItemInfo per-patch drift list; the per-patch summaries that used to open `CLAUDE.md`.
+- [`docs/validated-patches.md`](validated-patches.md) — Per-patch table (1.03 → 2.06.01): item counts, parse status, each drift and how it was pinned; the ItemInfo per-patch drift list; the per-patch summaries that used to open `CLAUDE.md`.
 - [`docs/save-side-probes.md`](save-side-probes.md) — Catalog of the `#[ignore]` save-side and gamedata probes and what each one catches.
 - [`docs/runtime-item-objects.md`](runtime-item-objects.md) — Runtime item-object offsets (2.05.01, re-checked on 2.06) and why the CE table does not read them.
 - [`docs/c-abi-surface.md`](c-abi-surface.md) — Full C-ABI bridge catalog + per-module source map (the detail formerly inlined in `CLAUDE.md`).

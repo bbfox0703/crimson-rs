@@ -20,6 +20,13 @@ and rewrites the CE table (`CrimsonDesert.CT`) in place:
    max stack and a flag byte, which the amount scripts read. Flags:
    1 = Quest inventory tab (InventoryKey 5), 2 = Kuku tab (InventoryKey 13),
    4 = no properties found for this item.
+5. **Version stamp.** Overwrites the visible first record, `*** Item related
+   scripts are aligned to game ver. <version> (checked <date>) ***`, on every
+   run, so the table shows which patch it was last checked against even when
+   nothing else moved. The version comes from `meta/0.paver`; without it the
+   stamp stays as it was and the report warns. A table without the record
+   gets one at the top. The stamp covers the item data (1-4) and does not say
+   that the scripts' AOBs still match.
 
 The old CE ID -> key mapping comes from the table itself (the current
 `ItemID.` list carries `/<key>` on every line), so no previous export is
@@ -39,6 +46,9 @@ Usage:
     uv run python scripts/update_ce_table.py --ct "D:/Github/My-Cheat-Tables/Crimson Desert/CrimsonDesert.CT"
         [--out out] [--props-bin "<archive>/<prev>"]
         [--game-dir PATH] [--dry-run]
+
+Run it on every game patch, also when the export did not change: the stamp is
+how a reader sees that the table was checked.
 """
 
 from __future__ import annotations
@@ -69,6 +79,10 @@ UNLIMITED_STACK = 0xFFFFFFFF
 
 DATA_DESC = "Item data table (auto-generated, do not edit) 道具資料表"
 DATA_DESC_PREFIX = "Item data table (auto-generated"
+
+STAMP_RE = re.compile(
+    r'(?<=<Description>)"\*\*\* Item related scripts are aligned to game ver\. [^"<]*"(?=</Description>)'
+)
 
 DROPDOWNS = [
     ("ItemID.", "output.txt"),
@@ -518,6 +532,44 @@ def upsert_data_entry(ct: str, script: str, rep: Report) -> str:
     return ct[:pos] + entry + ct[pos:]
 
 
+# ---------------------------------------------------------------- version stamp
+
+
+def game_version(paver: str) -> str | None:
+    """`2/6/1` -> `2.06.01`; None when the paver could not be read."""
+    m = re.fullmatch(r"(\d+)/(\d+)/(\d+)", paver)
+    return f"{int(m[1])}.{int(m[2]):02d}.{int(m[3]):02d}" if m else None
+
+
+def stamp_version(ct: str, paver: str, rep: Report) -> str:
+    version = game_version(paver)
+    if version is None:
+        rep.warn("讀不到 meta/0.paver，版本註解沒有更新 (可用 --game-dir 指定安裝目錄)")
+        return ct
+    text = (f'"*** Item related scripts are aligned to game ver. {version} '
+            f'(checked {_dt.date.today():%Y-%m-%d}) ***"')
+    ct, n = STAMP_RE.subn(lambda _: text, ct)
+    if n == 0:
+        new_id = max(int(x) for x in re.findall(r"<ID>(\d+)</ID>", ct)) + 1
+        head = re.search(r"\n  <CheatEntries>\n", ct)
+        if not head:
+            rep.warn("CT 找不到最上層的 <CheatEntries>，版本註解沒有新增")
+            return ct
+        entry = (
+            "    <CheatEntry>\n"
+            f"      <ID>{new_id}</ID>\n"
+            f"      <Description>{text}</Description>\n"
+            "      <Color>8913FF</Color>\n"
+            "      <GroupHeader>1</GroupHeader>\n"
+            "    </CheatEntry>\n"
+        )
+        ct = ct[:head.end()] + entry + ct[head.end():]
+    elif n > 1:
+        rep.warn(f"CT 有 {n} 筆版本註解，全部都更新了")
+    rep.add(f"  {'新增' if n == 0 else '已覆寫'}: {text}")
+    return ct
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -526,7 +578,7 @@ def main() -> None:
     ap.add_argument("--ct", required=True, help="path to CrimsonDesert.CT")
     ap.add_argument("--out", default="out", help="export_for_ce.py output folder (default: out)")
     ap.add_argument("--props-bin", help="archived version folder to take item properties from")
-    ap.add_argument("--game-dir", help="install path (only for the paver stamp)")
+    ap.add_argument("--game-dir", help="install path (only for the version stamp)")
     ap.add_argument("--dry-run", action="store_true", help="write the report only")
     args = ap.parse_args()
 
@@ -604,6 +656,10 @@ def main() -> None:
     by_flag = {f: sum(1 for it in items if it.flags & f) for f in (FLAG_QUEST, FLAG_KUKU, FLAG_UNKNOWN)}
     rep.add(f"  任務 {by_flag[FLAG_QUEST]}  Kuku {by_flag[FLAG_KUKU]}  屬性未知 {by_flag[FLAG_UNKNOWN]}  "
             f"堆疊1 {sum(1 for it in items if it.stack_word == 1)}")
+
+    # 5. version stamp
+    rep.h("5. 版本註解")
+    ct = stamp_version(ct, paver, rep)
 
     with (out_dir / "ce_item_data.tsv").open("w", encoding="utf-8", newline="\n") as fh:
         fh.write("ce_id\tkey\tmax_stack\tflags\tquest\tkuku\tunknown\tname_zh_tw\tname_en\n")
