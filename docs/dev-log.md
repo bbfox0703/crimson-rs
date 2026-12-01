@@ -25,6 +25,24 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-01 — Every item icon through the C ABI
+
+Asked for by CrimsonAtomtic. 2.06.01 gives 1007080 `PS_Portal_Lantern` three icons (lit, auto, default),
+but group `0012` ships a texture only for the default one, and `crimson_iteminfo_lookup_icon_path_hash`
+returns entry 0, the lit one.
+
+- **New:** `crimson_iteminfo_icon_count` and `crimson_iteminfo_icon_at` (icon hash plus the length of the
+  entry's `gimmick_state_list`), in list order. Both loaders fill the list. `lookup_icon_path_hash` and
+  the summary struct are unchanged.
+- **Measured on 2.06.01**, base + DLC-only items (8,379): list length 1 on 8,193, 2 on 168, 3 on 12, 0 on
+  6. All 12 three-icon items list state counts 1, 2, 0; every entry of a one- or two-icon item has 0, so
+  the state count cannot rank the two. No `icon_path` is 0, and DLC rows of shared keys carry the base
+  list. `0012` (base) holds only `itemicon_prefab_cd_t0000_lantern_0011.dds` of the three.
+- **Not established:** what the second icon of the 168 two-icon items is for. Whether a texture exists
+  is not in the table; the caller checks the archive.
+- **Tests:** 450 passed, 48 ignored (+2), with the live 2.06.01 install; strict clippy clean.
+- **CrimsonAtomtic:** re-vendor, then walk the list and take the first icon whose texture exists.
+
 ## 2026-12-01 — Crimson Desert 2.06.01: content only
 
 Paver `2/6/1`, build `0x79e93f75`, `dlc_01` revision 12, Steam build 27031466 (2026-11-30). No parser
