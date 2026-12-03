@@ -321,6 +321,11 @@ the save and needs no bridge beyond the block decoder.
   (`7-reset-courted-again`). A second wedding was not tried. Not offered: marrying (the game makes it
   quick), ending a marriage (the game must resume the witches' quests), and any
   state of a witch (1002938–1002941), whose romance is a quest line.
+  **This is a rule for the editor's UI; the C ABI does not enforce it.** The
+  save writers are generic and accept any value on any NPC, witches included.
+  Before writing anything else, note that the affinity is kept twice, that the
+  witches' quests are not updated, and that an NPC with no `FieldNPCSaveData`
+  row cannot be given one by a scalar write.
 - **Not traced**: `conditioninfo.dlc_01` holds
   `CheckTribe(Human) && CheckAffinityLevel(<Me>)>=3 && IsMarriageable() &&
   CheckMaritalState(<Me>,Single)` and `Affinity()>=100`; which interaction uses
