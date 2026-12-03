@@ -25,6 +25,21 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-03 — The marriage editing rule binds the UI, not the C ABI
+
+The maintainer's rule (an ordinary NPC's Divorced → no relationship, nothing else) is the C# editor's
+UI policy. The C ABI stays open: what a user writes to an NPC's or a witch's marital data is their own
+responsibility. The doc said only "what an editor may write", which could read as the ABI refusing the
+rest.
+
+- **Checked:** no code path in `src/` treats `_npcMaritialStateDataList` or the witches' keys
+  (1002938–1002941) specially; the save writers accept any value on any block.
+- **Docs:** "Marriage (2.04+)" in [`c-abi-surface.md`](c-abi-surface.md) now says so, and lists what a
+  direct write does not handle: the second affinity copy, the witches' quests, and an NPC with no
+  `FieldNPCSaveData` row.
+- **Code:** none. **Tests:** unchanged (453 passed, 48 ignored).
+- **CrimsonAtomtic:** nothing to do; the UI keeps the rule.
+
 ## 2026-12-01 — Marriage states confirmed from saves; a divorce can be reset
 
 The maintainer married Kliff to Dalia, travelled together and divorced, keeping a save at each
