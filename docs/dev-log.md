@@ -25,6 +25,71 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-11 — update_ce_aob.py: the CE table's AOBs checked offline against a new build
+
+The CE table's AOB scripts were re-checked by hand on every patch, in the running game, and their
+`ORIGINAL CODE` comments rewritten by hand. `scripts/update_ce_aob.py` does the checking and the
+comment rewriting offline, from two `CrimsonDesert.exe` files on disk.
+
+- **Why offline works:** Denuvo does not encrypt the code on disk. The table's comments, captured in
+  the running 2.06.01 game, equal the 2.06.01 exe's bytes at the same RVA in every block that belongs
+  to that build. Denuvo renames the PE sections per build (`.shared` → `.bss` for the main code), so
+  code is found by the executable flag.
+- **What it checks per `aobscanmodule`:** hit count in both exes; the overwritten instructions (from
+  `readmem` / `reassemble` / `db`) start, end and decode the same at the new point; the 16
+  instructions on each side, as shapes with code and data addresses masked. An AOB without a hit is
+  relocated from masked instruction windows (near the old point, then the whole exe) and gets a
+  suggested unique AOB. `--write` regenerates the comment blocks (same instruction counts; the lines
+  between the INJECTING markers keep CE's own wording) and the addresses in the `// <instruction>`
+  line above each `reassemble`. It never touches an AOB or code.
+- **Format:** Iced's NASM formatter plus AOBMaker's `// signed:` rule (ported from its
+  `SignedImmediateAnnotator`) reproduces 2,698 of 2,709 lines of the 2.06.01 blocks from the 2.06.01
+  exe. The 11 others are one block pasted in CE's syntax.
+- **2.06.01 → 2.07 run:** 19 `OK` (main code moved up by +0xBA80 to +0x2C030); `MULTI` 1 (pet
+  friendship: two hits in both builds, the first one's frame grew `rbp+548` → `+598`, outside the
+  patched bytes); `CHECK` 1 (`INJECT_FAST_ENEMY_KILL_CHK2`, in the second executable section, moved
+  −0x5650AE, identical up to the function's `ret`); `MISSING` 1 (`INJECT_ITEM_REMOVE_NO_DEC`, moved
+  −0x897550 to `+D6425B0`: the obfuscated `mov ebx,0CEB2DBE4` / `add ebx,[rel …]` store after it
+  became `mov dword [r11],0`, and the AOB's last byte was that constant; its 7 patched bytes are the
+  same); `BROKEN` 1 (`INJECT_GET_HP_1_3`, no hit on 2.06.01 either, disabled in the table). The
+  comments of 21 scripts were rewritten (the 19 plus the two checked by hand); every rewritten line
+  matches the 2.07 exe. The maintainer then fixed `INJECT_ITEM_REMOVE_NO_DEC`'s AOB by hand.
+- **Stub hooks:** a function Denuvo moved into its section keeps a stub at its old main-section
+  address, a 5-byte `jmp` to the moved body followed by filler that differs per build, and the main
+  section's callers call the stub. `INJECT_FAST_ENEMY_KILL_CHK2` (stub `+1A13ED0` → `+B4897A0`, 6
+  main-section callers) now hooks the stub. A Lua block finds it through two caller AOBs that end in
+  the `call` (each unique in 2.06.01 and 2.07, and both builds' calls reach their stubs) and
+  registers the hook name at the call target. The cave calls the original body, then runs the old
+  rules. That gives the same result as the old mid-function hook, because the store it patched
+  (`[stat+08]`) is the function's last write before `ret`. The HP-only test now reads the stat's
+  `u16` kind at `[obj+0]` (the `statusinfo` row: 0 Hp, 25 Stamina, 26 Mp, consistent with the old
+  address-nibble test, which matches when the per-character stat array, stride 0x90, is
+  256-aligned); `i_fek_hp_check = 0` restores the nibble test. The maintainer checked it in the
+  game on 2.07.
+- **`INJECT_ITEM_REMOVE_NO_DEC` stays in the Denuvo section.** The same rewrite (stub `+277E5F0` →
+  `+D6424F0`, 7 main-section callers; the cave ran only when the result word was 0, the store's only
+  path) did not catch dropping an item in the game: 20 sugar cubes dropped below 19 were not kept.
+  The old hook inside the function body does catch it. So the drop path presumably reaches the
+  function from inside the Denuvo section, through one of its 2 direct callers there (`+C9EAEB9`,
+  `+D617357`), but this is not traced. The maintainer notes that the Black Desert engine keeps a
+  client and a server item count, and that changing only the client one never works. The script
+  was restored to its committed form.
+- `update_ce_aob.py` reads the Lua block (`local hook = …` / `local callers = {…}`), checks
+  every caller, compares the jumped-to function as a whole (95–97 % the same, 2.06.01 → 2.07), and
+  writes the whole comment block (caller, stub between the markers, function body).
+- **Not established:** that the other scripts behave in 2.07; that is only seen in the game. For
+  the stub hook, also not established:
+  - that `[obj+0]` is the stat kind. This is inferred from the code: `movzx edx,word [rcx]` indexes
+    the status definition table.
+  - whether the stat function's 2 direct callers inside the Denuvo section (`+B455A98`,
+    `+B483F72`) handle anything the script needs. They skip the stub, the way the item drop did.
+- **Exe archive:** the 2.07 exe is kept at `X:\Crimson Desert\exe-backup\2.07\bin64\`; the runbook
+  (`scripts/CLAUDE.md`, step 0) now keeps each new build's exe.
+- `iced-x86` is a one-off `uv run --with` package, not a project dependency. No Rust change; tests
+  unchanged. CrimsonAtomtic: nothing.
+
+-----
+
 ## 2026-12-11 — 2.07: the dlc_01 keys that left with the patch
 
 The 2.07 entry below (#137) counted the removed DLC items but not the other `dlc_01` tables. The
