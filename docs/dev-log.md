@@ -25,6 +25,24 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-11 — 2.07: the dlc_01 keys that left with the patch
+
+The 2.07 entry below (#137) counted the removed DLC items but not the other `dlc_01` tables. The
+CrimsonAtomtic session found six missions a 2.06.01 save still holds that no 2.07 table names; a diff
+of every key snapshot (`data/gamedata-keys-2.06.01/` against `-2.07/`) found the rest.
+
+- **Gone from the game:** `missioninfo.dlc_01` −6 (1004818–1004823, `Mission_MiniGame_Ceelo*`),
+  `gimmickinfo.dlc_01` −16 (the cliff buildings' gimmicks, beside the 16 items already recorded). No
+  2.07 table, base or DLC, holds these keys, so they read as unnamed keys in an older save.
+- **Only the DLC copy removed:** `questinfo.dlc_01` −5 (`Contents_MiniGame_*_Mission`), `skill.dlc_01`
+  −5 (75087–75091), `storeinfo.dlc_01` −8 (`Store_*_General`). The base tables still hold all 18, so
+  names resolve with or without the DLC merge.
+- **Added:** `questinfo.dlc_01` +1, `storeinfo.dlc_01` +2, `gimmickinfo` +4 / `.dlc_01` +37, `skill` +1.
+- `validated-patches.md`'s 2.07 row now lists these. Doc only; no code or test changed.
+- **CrimsonAtomtic:** nothing beyond what it already did (MissionKey coverage baseline 5 → 11).
+
+-----
+
 ## 2026-12-11 — Crimson Desert 2.07: an inline condition in iteminfo's PageData
 
 2.07 (paver `2/7/0`, `dlc_01` revision 13, Steam build 27279318) moved one iteminfo layout: every
