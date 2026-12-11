@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3::types::PyDict;
 
+use super::inline_condition::InlineCondition;
 use super::keys::*;
 use crate::binary::*;
 use crate::py_binary_struct;
@@ -323,6 +324,11 @@ py_binary_struct! {
         pub right_page_texture_path: CString<'a>,
         pub left_page_related_knowledge_info: KnowledgeKey,
         pub right_page_related_knowledge_info: KnowledgeKey,
+        // 2.07: an inline condition, none on all but one page
+        // (`Quest_WantedPaper_0103`, `CompleteMission`).
+        pub unk_page_condition: InlineCondition<'a>,
+        // 2.07; named for its position.
+        pub unk_post_page_condition: u8,
         // 0, except 2 on the pages of the DLC's `Hidden_Ocean_TreasureMap_*`
         // items. Named for its position.
         pub unk_post_right_page_related_knowledge_info: u8,

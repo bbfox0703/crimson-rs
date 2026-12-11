@@ -542,7 +542,7 @@ absorbed by list-header variants (`marker_run_plus_zeros`, `ones_then_count`,
   compares the install's `(major, minor)` against this and the minor bridge.
   Backs onto `crate::binary::paver::PARSER_TARGET_GAMEDATA_MAJOR`.
 - `crimson_parser_target_gamedata_minor() -> u16` — the gamedata `minor` this
-  build's parsers target (currently **6**, i.e. 2.06 / 2.06.01). **Single source of
+  build's parsers target (currently **7**, i.e. 2.07). **Single source of
   truth**: the value lives in `crate::binary::paver::PARSER_TARGET_GAMEDATA_MINOR`,
   so a new patch is one Rust bump and every consumer follows — no more lock-step
   `ParserTargetMinor` edits on the C# side (promoting this killed the 5th such

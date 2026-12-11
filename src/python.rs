@@ -89,7 +89,7 @@ pub fn parse_iteminfo_from_bytes_inner(py: Python<'_>, data: &[u8]) -> PyResult<
     let mut offset = 0;
     let mut items = Vec::new();
     while offset < data.len() {
-        let item = ItemInfo::read_from(data, &mut offset).map_err(|e| {
+        let item = crate::item_info::read_item(data, &mut offset).map_err(|e| {
             PyValueError::new_err(format!("parse error at offset 0x{:08X}: {}", offset, e))
         })?;
         items.push(to_py_item(py, &item)?);
@@ -124,7 +124,7 @@ fn scan_next_item_start(data: &[u8], from_offset: usize) -> Option<usize> {
 /// `spans`, `errors` (list of `{item_start, fail_offset, recovered_at, ...}`).
 #[pyfunction]
 pub fn parse_iteminfo_lossy(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
-    use crate::binary::{BinaryReadTracked, FieldRange};
+    use crate::binary::FieldRange;
 
     let mut offset = 0;
     let mut py_items = Vec::new();
@@ -136,7 +136,7 @@ pub fn parse_iteminfo_lossy(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
         let mut path_buf = String::new();
         let mut ranges: Vec<FieldRange> = Vec::new();
 
-        match ItemInfo::read_tracked(data, &mut offset, &mut path_buf, &mut ranges) {
+        match crate::item_info::read_item_tracked(data, &mut offset, &mut path_buf, &mut ranges) {
             Ok(item) => {
                 py_items.push(to_py_item(py, &item)?);
                 let span = PyDict::new(py);
@@ -172,7 +172,7 @@ pub fn parse_iteminfo_lossy(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
 
 #[pyfunction]
 pub fn parse_iteminfo_tracked(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
-    use crate::binary::{BinaryReadTracked, FieldRange};
+    use crate::binary::FieldRange;
 
     let mut offset = 0;
     let mut py_items = Vec::new();
@@ -186,7 +186,7 @@ pub fn parse_iteminfo_tracked(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>
         let mut path_buf = String::new();
         let mut ranges: Vec<FieldRange> = Vec::new();
 
-        match ItemInfo::read_tracked(data, &mut offset, &mut path_buf, &mut ranges) {
+        match crate::item_info::read_item_tracked(data, &mut offset, &mut path_buf, &mut ranges) {
             Ok(item) => {
                 py_items.push(to_py_item(py, &item)?);
 
@@ -272,7 +272,7 @@ pub fn inspect_legacy_patches(
     patches: &Bound<'_, PyList>,
     header: Option<&[u8]>,
 ) -> PyResult<Py<PyAny>> {
-    use crate::binary::{BinaryReadTracked, FieldRange};
+    use crate::binary::FieldRange;
     use std::collections::HashMap;
     let header_names: Option<Vec<String>> = header.map(|h| {
         crate::binary::static_header::parse_named_header(h, 2, 4)
@@ -291,7 +291,7 @@ pub fn inspect_legacy_patches(
         let span_start = offset;
         let mut path_buf = String::new();
         let mut ranges: Vec<FieldRange> = Vec::new();
-        let item = ItemInfo::read_tracked(vanilla_bytes, &mut offset, &mut path_buf, &mut ranges)
+        let item = crate::item_info::read_item_tracked(vanilla_bytes, &mut offset, &mut path_buf, &mut ranges)
             .map_err(|e| {
                 PyValueError::new_err(format!(
                     "parse error at offset 0x{:08X}: {}",
@@ -419,8 +419,12 @@ fn wr_item_checked(buf: &mut Vec<u8>, item: &Bound<'_, PyAny>) -> PyResult<()> {
     let start = buf.len();
     wr_item(buf, item)?;
     let row = &buf[start..];
-    let mut off = 0;
-    let ok = ItemInfo::read_from(row, &mut off).is_ok() && off == row.len();
+    let ok = crate::item_info::inline_condition::read_item_probed(
+        0,
+        |o| ItemInfo::read_from(row, o),
+        |end| end == row.len(),
+    )
+    .is_ok_and(|(_, end)| end == row.len());
     if !ok {
         let key: Option<u32> = item.cast::<PyDict>().ok().and_then(|d| get(d, "key").ok());
         return Err(PyValueError::new_err(format!(

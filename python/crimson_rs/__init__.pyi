@@ -164,6 +164,11 @@ class PageData(TypedDict):
     """KnowledgeKey (u32)."""
     right_page_related_knowledge_info: int
     """KnowledgeKey (u32)."""
+    unk_page_condition: bytes | None
+    """2.07: inline condition. None, or the condition's bytecode (the bytes after
+    the `01` tag, as a `conditioninfo` row holds them after its `00 00`)."""
+    unk_post_page_condition: int
+    """u8, 2.07; 0 on every page."""
     unk_post_right_page_related_knowledge_info: int
     """u8. 0, or 2 on the DLC's treasure-map pages."""
 

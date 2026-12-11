@@ -72,14 +72,15 @@ pub const PARSER_TARGET_GAMEDATA_MAJOR: u16 = 2;
 /// off. Consumers read it through the
 /// `crimson_parser_target_gamedata_minor()` C ABI instead of duplicating the
 /// number.
-pub const PARSER_TARGET_GAMEDATA_MINOR: u16 = 6;
+pub const PARSER_TARGET_GAMEDATA_MINOR: u16 = 7;
 
 /// Every gamedata `minor` this build's parsers can load without mis-decoding.
 ///
 /// Always includes [`PARSER_TARGET_GAMEDATA_MINOR`]. Kept a single-element
 /// allow-list tracking just the target. The table parsers read both the 2.06
-/// and the pre-2.06 row layout, but iteminfo's own row and the dye palette
-/// record differ from minor 5, so minor 5 is out. Minor 4 stays out even
+/// and the pre-2.06 row layout, but iteminfo's `PageData` differs from minor
+/// 6, and its row and the dye palette record from minor 5, so both are out.
+/// Minor 4 stays out even
 /// where a parser would still read it, because the patch floor below applies
 /// to the target minor only, and listing 4 would let 2.04.03 through.
 /// Widen the list when a patch ships data an existing parser still reads

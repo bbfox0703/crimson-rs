@@ -18,7 +18,6 @@ use std::os::raw::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::error;
-use crate::binary::BinaryRead;
 use crate::item_info::ItemInfo;
 
 // ── Static-flag bitmask layout (CrimsonItemInfoFlags) ──────────────────────
@@ -359,7 +358,7 @@ impl CrimsonItemInfoHandle {
         };
         let mut header_items = header_items.map(|v| v.into_iter());
         // Walk the input the same way `test_full_roundtrip` in lib.rs
-        // does. Each `ItemInfo::read_from` advances `offset`; we keep
+        // does. Each `read_item` advances `offset`; we keep
         // going until the buffer is consumed.
         let mut offset = 0usize;
         let mut entries: Vec<(u32, String)> = Vec::new();
@@ -383,7 +382,7 @@ impl CrimsonItemInfoHandle {
                     }
                     None => break,
                 },
-                None if offset < data.len() => ItemInfo::read_from(data, &mut offset)?,
+                None if offset < data.len() => crate::item_info::read_item(data, &mut offset)?,
                 None => break,
             };
             entries.push((item.key.0, item.string_key.data.to_owned()));
@@ -2224,7 +2223,6 @@ mod tests {
     #[test]
     #[ignore = "investigation only — find the iteminfo field that classifies a gem"]
     fn _probe_iteminfo_gem_classification() {
-        use crate::binary::BinaryRead;
         use crate::item_info::ItemInfo;
 
         let Some(pamt_path) = find_pamt_for_iteminfo() else {
@@ -2246,7 +2244,7 @@ mod tests {
         let mut offset = 0usize;
         let mut found = std::collections::HashMap::<u32, ItemInfo>::new();
         while offset < bytes.len() {
-            let item = ItemInfo::read_from(&bytes, &mut offset).unwrap();
+            let item = crate::item_info::read_item(&bytes, &mut offset).unwrap();
             if targets.contains(&item.key.0) {
                 found.insert(item.key.0, item);
             }
