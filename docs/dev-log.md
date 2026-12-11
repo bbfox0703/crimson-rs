@@ -52,6 +52,8 @@ reads changed shape. Details and the evidence are in the 2.07 row of
   to end in bytes that also read as the fields after it).
 - **Tests:** 456 passed, 48 ignored (+3, the `InlineCondition` probe); strict clippy clean. Two 2.07 saves
   (slot102, slot107) decode with no undecoded range (1,078 and 1,091 blocks): no save-body drift seen.
+- **Dependencies:** `serde_json` 1.0.149 → 1.0.157 in `Cargo.lock` for RUSTSEC-2026-0649 / -0650 / -0659
+  (published 2026-12-06), which failed `cargo audit`. No feature set builds it, so no code changed.
 - **CrimsonAtomtic:** refresh the vendored copy and the minor-7 gate. 1,349 CE item IDs changed (the 193
   reordered base rows and 1,156 DLC-only rows).
 
