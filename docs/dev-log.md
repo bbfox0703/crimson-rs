@@ -25,6 +25,55 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-11 — Crimson Desert 2.07.01: content only; the item key dump ends at the array's count
+
+Paver `2/7/1`, build `0xa35cf97b`, `dlc_01` revision 14, Steam build 27311695 (2026-12-11). The patch
+notes list a crash fix and a shotgun sound fix. No parser code changed, and `PARSER_MIN_GAMEDATA_PATCH`
+stays 0.
+
+- **How it was checked:** the 2.07.01 tables, English PALOC and exe are archived and compared with 2.07
+  by hash. The patch did not rewrite base group `0008`: all 277 base static-info files and the 45 English
+  PALOC files are byte-identical. In `dlc_01` three files differ by one byte each: one condition was
+  rekeyed 0xF8007 → 0xF8008 (`conditioninfo.dlc_01` header and body) and the `gameeventhandler.dlc_01`
+  reference to it followed. The condition is `QuestKey(…_DragonKillCastle) || QuestKey(…_FlameKnights)`;
+  neither key is in the base table, so why it moved is open.
+- **Export and CE table:** `export_for_ce.py` gives `ok=8,363 leftover=0 fail=0`, and its output
+  (items.jsonl, `ce_item_data.tsv`, all 15 languages) is byte-identical to the 2.07 export, so CE item
+  IDs are unchanged. `update_ce_table.py` changed only the stamp (`game ver. 2.07.01`). All 65 key
+  snapshots in `gamedata-keys-2.07.01/` equal 2.07's.
+- **AOBs:** `update_ce_aob.py` against the 2.07 exe: 22 OK (most moved +0xD0), the pet-friendship AOB
+  MULTI as on 2.07, and `INJECT_ITEM_REMOVE_NO_DEC` CHECK. That one moved −0x36BC00 inside the Denuvo
+  section. The 7 hooked bytes and the 14 instructions before them are unchanged, and the AOB has one hit;
+  the 72% context score comes from the Denuvo filler after the function's `ret`. It was accepted and every
+  `ORIGINAL CODE` comment regenerated. The stub target of `INJECT_FAST_ENEMY_KILL_CHK2` lost one
+  obfuscated sequence (`mov esi,[rel]; add esi,-0x50; lea r14,[rdi+rsi]` became `lea r14,[rdi+0x18]`); the
+  script hooks the stub, not that body.
+- **Archive:** the Google Drive copy (`bin_backup`, `exe-backup`) is now kept on both PCs with the three
+  newest versions only; 2.06 left `bin_backup` there and stays on `X:`. The machine notes in
+  `scripts/CLAUDE.md` say so, and step 0 of the runbook copies a new version there.
+- **Keys:** `keys-2.07.01.txt` / `keys-2.07.01-dlc_01.txt` (7,068 + 1,295) equal the header order and the
+  2.07 lists; `keys.txt` is unchanged.
+- **Why the CE dump ran past the end:** it stopped only at a null object pointer (`+0x20`), and the heap
+  after the array is not cleared. Read from the running game (`ReadProcessMemory` only): elements
+  8,363 and 8,364 are leftover data (object pointer `0x34FFA82E2051`, not aligned; `+0x2C` = 0x5F83, where
+  every element has 0), then `0xFF` fill. The array's owner holds `[u64 data][u32 count = 8,363][u32
+  capacity = 10,602]`. All 8,363 elements pass three checks (object pointer 0x40-aligned, `+0x08`
+  pointer 0x10-aligned, `+0x2C` zero) and the first leftover fails all three. `+0x18` is a u8 table id
+  (the documented u16 read the next byte too), and 8,202 elements carry 1 = 6,907 overrides + 1,295
+  DLC-only.
+- **The fix, in two dumpers:** `Dump in-game item key array.CEA` (My-Cheat-Tables) now walks while the
+  checks pass, finds the owner by scanning for the array's address, and writes nothing when the two ends
+  differ. The new `scripts/dump_item_keys.py` does the same from outside the game, read-only, then
+  compares the dump with the header order and writes the `data\keys*.txt` files; two to three minutes,
+  two scans of writable memory. Its dump equals the first 8,363 lines of the maintainer's CE dump. The
+  CEA's Lua was run in Lua 5.5 (lupa) with CE's read functions backed by the same read-only access and
+  gave the same 8,363 keys, but it has not been run in Cheat Engine itself.
+- **Tests:** 456 passed, 48 ignored, with the live 2.07.01 install.
+- **Title screen:** after a restart, at the title screen, `dump_item_keys.py` found the array at a new
+  address with the same 8,363 keys and owner count, in 1 min 42 s (2 min 34 s in a save).
+- **Not established:** that the CE scripts behave in 2.07.01; that is only seen in the game.
+- **CrimsonAtomtic:** nothing to do. No API or behaviour change, and the version gate passes 2.07.01.
+
 ## 2026-12-11 — update_ce_aob.py: the CE table's AOBs checked offline against a new build
 
 The CE table's AOB scripts were re-checked by hand on every patch, in the running game, and their
