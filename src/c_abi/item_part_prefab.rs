@@ -69,7 +69,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use super::error;
-use crate::binary::BinaryRead;
 use crate::part_prefab_dye_slot_info::PartPrefabDyeSlotInfoEntry;
 
 /// One body variant of an item: one `merged_prefab_visual_list` element
@@ -254,7 +253,7 @@ fn join_items(
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset < iteminfo_pabgb.len() {
-        let item = crate::item_info::ItemInfo::read_from(iteminfo_pabgb, &mut offset)?;
+        let item = crate::item_info::read_item(iteminfo_pabgb, &mut offset)?;
         let mut variants: Vec<ItemPrefabVariant> = Vec::new();
         for pd in &item.merged_prefab_visual_list.items {
             let mut keys: Vec<u32> = Vec::new();
@@ -2144,7 +2143,7 @@ mod tests {
         let (mut dyeable, mut resolved) = (0u32, 0u32);
         let mut off = 0;
         while off < j.item_b.len() {
-            let it = crate::item_info::ItemInfo::read_from(&j.item_b, &mut off).unwrap();
+            let it = crate::item_info::read_item(&j.item_b, &mut off).unwrap();
             if it.is_dyeable != 0 {
                 dyeable += 1;
                 resolved += u32::from(bits_of(h, it.key.0, None).0 == error::OK);
@@ -2360,7 +2359,7 @@ mod tests {
         let (mut dlc_dyeable, mut resolved) = (0u32, 0u32);
         let mut off = 0;
         while off < it_d.len() {
-            let it = crate::item_info::ItemInfo::read_from(&it_d, &mut off).unwrap();
+            let it = crate::item_info::read_item(&it_d, &mut off).unwrap();
             if base_keys.contains(&it.key.0) || it.is_dyeable == 0 {
                 continue;
             }
@@ -2392,7 +2391,7 @@ mod tests {
         let mut s = std::collections::HashSet::new();
         let mut off = 0;
         while off < j.item_b.len() {
-            s.insert(crate::item_info::ItemInfo::read_from(&j.item_b, &mut off).unwrap().key.0);
+            s.insert(crate::item_info::read_item(&j.item_b, &mut off).unwrap().key.0);
         }
         s
     }

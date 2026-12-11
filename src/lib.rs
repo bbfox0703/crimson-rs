@@ -102,12 +102,10 @@ pub fn crimson_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use crate::binary::gamedata_layout;
-    use crate::binary::BinaryRead;
     use crate::binary::BinaryWrite;
     use crate::binary::paloc::LocalizationFile;
     use crate::binary::pamt::PackMeta;
     use crate::binary::papgt::PackGroupTreeMeta;
-    use crate::item_info::ItemInfo;
 
     // The install the live tests read: `CRIMSON_GAME_ROOT`, else the
     // maintainer's default path (`gamedata_layout::game_root`). Tests skip
@@ -147,7 +145,7 @@ mod tests {
         let mut offset = 0;
         let mut items = Vec::new();
         while offset < data.len() {
-            items.push(ItemInfo::read_from(&data, &mut offset).unwrap());
+            items.push(crate::item_info::read_item(&data, &mut offset).unwrap());
         }
         assert_eq!(offset, data.len(), "did not consume all bytes");
 

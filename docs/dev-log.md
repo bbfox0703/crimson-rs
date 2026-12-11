@@ -25,6 +25,38 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-11 — Crimson Desert 2.07: an inline condition in iteminfo's PageData
+
+2.07 (paver `2/7/0`, `dlc_01` revision 13, Steam build 27279318) moved one iteminfo layout: every
+`PageData` element gained an inline condition and a `u8` before its trailing byte. Nothing else crimson-rs
+reads changed shape. Details and the evidence are in the 2.07 row of
+[`validated-patches.md`](validated-patches.md).
+
+- **Pinned how:** per-row size deltas from the 2.06.01 and 2.07 headers, byte diffs of single rows, and the
+  page counts from a 2.06.01 sibling build. Only one page has a condition (1000604
+  `Quest_WantedPaper_0103`, `CompleteMission(Mission_Dem_Wanted_Criminal_Henrik)`); its 12-byte bytecode
+  equals the form `conditioninfo` holds for `CompleteMission` rows. That fixes the order [condition][u8].
+- **Code:** `item_info::InlineCondition` (`None`, or the bytecode). The bytecode has no length and each
+  condition function has its own argument layout, so a row holding one is read by trying lengths 1–1024
+  until the row parses: against the header's row end in `parse_iteminfo_with_header`, and in body-only reads
+  by the next row also reading (`item_info::read_item` / `read_item_tracked`, now used by every body-only
+  caller). `ItemInfo::read_from` alone fails on such a row. Python: `unk_page_condition` is `None` or
+  `bytes`; `export_for_ce.py` writes it to `items.jsonl` as hex.
+- **Gate:** `PARSER_TARGET_GAMEDATA_MINOR` 6 → 7, patch floor 0; a 2.06.x install no longer passes.
+- **Content:** base rows 2,183–2,365 and 2,805–2,814 reordered (same keys); `iteminfo.dlc_01` lost 16
+  DLC-only rows, so DLC-only items are 1,295 and 1,349 CE IDs moved (CE table updated, 0 warnings).
+  Pins moved: `itemgroupinfo` 1,688 rows, `stringinfo` 33,861. The CE dump of the running game agrees with
+  the header order on all 8,363 keys (`keys-2.07.txt`, `keys-2.07-dlc_01.txt`; two garbage keys after them cut).
+- **Not established:** what the new `u8` after the condition means (0 everywhere), and whether a probe can
+  pick a wrong length on some future row (it takes the shortest length that reads; the bytecode would have
+  to end in bytes that also read as the fields after it).
+- **Tests:** 456 passed, 48 ignored (+3, the `InlineCondition` probe); strict clippy clean. Two 2.07 saves
+  (slot102, slot107) decode with no undecoded range (1,078 and 1,091 blocks): no save-body drift seen.
+- **Dependencies:** `serde_json` 1.0.149 → 1.0.157 in `Cargo.lock` for RUSTSEC-2026-0649 / -0650 / -0659
+  (published 2026-12-06), which failed `cargo audit`. No feature set builds it, so no code changed.
+- **CrimsonAtomtic:** refresh the vendored copy and the minor-7 gate. 1,349 CE item IDs changed (the 193
+  reordered base rows and 1,156 DLC-only rows).
+
 ## 2026-12-03 — The marriage editing rule binds the UI, not the C ABI
 
 The maintainer's rule (an ordinary NPC's Divorced → no relationship, nothing else) is the C# editor's

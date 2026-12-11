@@ -6566,10 +6566,9 @@ mod tests {
             type SampleRow = (u32, String, Vec<(usize, Vec<u32>)>);
             let mut sample_rows: Vec<SampleRow> = Vec::new();
             let mut item_hashes_by_key: HashMap<u32, Vec<u32>> = HashMap::new();
-            use crate::binary::BinaryRead;
             while offset < iteminfo_bytes.len() {
                 let item =
-                    crate::item_info::ItemInfo::read_from(&iteminfo_bytes, &mut offset)
+                    crate::item_info::read_item(&iteminfo_bytes, &mut offset)
                         .expect("parse iteminfo row");
                 total_items += 1;
                 let prefab_list = &item.merged_prefab_visual_list.items;
@@ -6688,7 +6687,6 @@ mod tests {
     #[test]
     #[ignore = "investigation only — _itemKey → _partPrefabKey deeper linkage probe"]
     fn _probe_itemkey_partprefab_linkage() {
-        use crate::binary::BinaryRead;
         use crate::binary::pamt::PackMeta;
         use crate::binary::paz;
         use std::collections::{HashMap, HashSet};
@@ -6822,7 +6820,7 @@ mod tests {
         let mut item_spans: Vec<(u32, String, bool, usize, usize)> = Vec::new();
         while offset < item_pabgb.len() {
             let start = offset;
-            let item = crate::item_info::ItemInfo::read_from(&item_pabgb, &mut offset)
+            let item = crate::item_info::read_item(&item_pabgb, &mut offset)
                 .expect("parse iteminfo row");
             item_spans.push((
                 item.key.0,
@@ -7247,7 +7245,6 @@ mod tests {
         }
 
         // ── Walk items, resolve prefab_names + log everything ──
-        use crate::binary::BinaryRead;
         let mut offset = 0usize;
         let mut dyeable_items_processed = 0usize;
         let mut prefab_name_resolved_direct_hit = 0usize;
@@ -7282,7 +7279,7 @@ mod tests {
         }
 
         while offset < item_pabgb.len() {
-            let item = crate::item_info::ItemInfo::read_from(&item_pabgb, &mut offset)
+            let item = crate::item_info::read_item(&item_pabgb, &mut offset)
                 .expect("parse iteminfo row");
             if item.is_dyeable == 0 {
                 continue;

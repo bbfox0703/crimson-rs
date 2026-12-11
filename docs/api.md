@@ -934,6 +934,8 @@ Variant type with a type tag.
     "right_page_texture_path": str,              # string
     "left_page_related_knowledge_info": int,     # KnowledgeKey (u32)
     "right_page_related_knowledge_info": int,    # KnowledgeKey (u32)
+    "unk_page_condition": bytes | None,          # 2.07: inline condition, None or its bytecode
+    "unk_post_page_condition": int,              # u8, 2.07: 0 on every page
     "unk_post_right_page_related_knowledge_info": int  # u8, 2.05.01: 0, or 2 on DLC treasure-map pages
 }
 ```

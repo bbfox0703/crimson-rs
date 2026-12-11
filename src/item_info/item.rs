@@ -1,3 +1,4 @@
+use super::inline_condition::read_item_probed;
 use super::keys::*;
 use super::structs::*;
 use crate::binary::*;
@@ -213,8 +214,7 @@ pub fn parse_iteminfo_with_header<'a>(
         let row = body.get(r.range()).ok_or_else(|| {
             Error::new(ErrorKind::UnexpectedEof, format!("row {i} ({}) runs past the body", r.name))
         })?;
-        let mut off = 0;
-        let mut item = ItemInfo::read_from(row, &mut off)
+        let (mut item, off) = read_item_probed(0, |o| ItemInfo::read_from(row, o), |end| end == row.len())
             .map_err(|e| Error::new(e.kind(), format!("row {i} ({}): {e}", r.name)))?;
         if off != row.len() {
             return Err(Error::new(
@@ -234,6 +234,49 @@ pub fn parse_iteminfo_with_header<'a>(
     Ok(out)
 }
 
+/// Read the row at `*offset` of an iteminfo body read without its header, and
+/// move `*offset` past it. Use this instead of `ItemInfo::read_from`, which
+/// fails on a row that holds an inline condition. Without the header the row's
+/// end is not known, so a condition's length is accepted when the next row
+/// also reads, or the body ends there.
+pub fn read_item<'a>(data: &'a [u8], offset: &mut usize) -> std::io::Result<ItemInfo<'a>> {
+    let read = |o: &mut usize| ItemInfo::read_from(data, o);
+    let (item, end) = read_item_probed(*offset, read, |end| {
+        end == data.len() || read_item_probed(end, read, |_| true).is_ok()
+    })?;
+    *offset = end;
+    Ok(item)
+}
+
+/// [`read_item`] that also records the byte range of every field it reads.
+pub fn read_item_tracked<'a>(
+    data: &'a [u8],
+    offset: &mut usize,
+    path: &mut String,
+    ranges: &mut Vec<FieldRange>,
+) -> std::io::Result<ItemInfo<'a>> {
+    let base = path.clone();
+    let read = |o: &mut usize| {
+        let (mut p, mut r) = (base.clone(), Vec::new());
+        ItemInfo::read_tracked(data, o, &mut p, &mut r).map(|item| (item, r))
+    };
+    let probed = read_item_probed(*offset, read, |end| {
+        end == data.len() || read_item_probed(end, |o| ItemInfo::read_from(data, o), |_| true).is_ok()
+    });
+    let ((item, found), end) = match probed {
+        Ok(v) => v,
+        Err(e) => {
+            // Read once more into the caller's buffers, so `offset` and `path`
+            // show where the read stopped.
+            let _ = ItemInfo::read_tracked(data, offset, path, ranges);
+            return Err(e);
+        }
+    };
+    ranges.extend(found);
+    *offset = end;
+    Ok(item)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,7 +293,7 @@ mod tests {
             return;
         };
         let mut offset = 0;
-        let item = ItemInfo::read_from(&data, &mut offset).unwrap();
+        let item = read_item(&data, &mut offset).unwrap();
         assert_eq!(item.key, ItemKey(2200));
         assert_eq!(item.row_index, 0);
         // 2.06: the name comes from the header, not the row.

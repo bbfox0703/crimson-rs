@@ -107,7 +107,7 @@ mod tests {
             unsafe { crimson_item_group_info_entry_count(sh, &mut count) },
             error::OK
         );
-        assert_eq!(count, 1682);
+        assert_eq!(count, 1688);
         for &(key, expected) in KNOWN {
             let mut req: usize = 0;
             assert_eq!(

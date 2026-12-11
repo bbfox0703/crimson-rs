@@ -53,6 +53,13 @@ import crimson_rs
 from gamedata_layout import GAMEDATA_GROUP, discover_paloc_targets, find_game_dir, resolve_bin_layout
 
 
+def _json_default(o):
+    """Raw bytes (an inline condition's bytecode, 2.07+) go to JSON as hex."""
+    if isinstance(o, bytes):
+        return o.hex()
+    raise TypeError(f"{type(o).__name__} is not JSON serializable")
+
+
 # Localization groups that may host the paloc files. Patches occasionally
 # move them between groups, so we scan a generous range. Korean lives in
 # 0019 (hence the lower bound), and the upper bound is intentionally loose
@@ -225,7 +232,7 @@ def export_iteminfo_anchored(
                 rec["_anchor_off"] = None
                 rec["_anchor_size"] = 0
                 rec["_status"] = status
-                fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+                fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":"), default=_json_default))
                 fh.write("\n")
                 items.append(rec)
                 continue
@@ -245,7 +252,7 @@ def export_iteminfo_anchored(
             rec["_anchor_size"] = end - off
             rec["_status"] = status
 
-            fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+            fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":"), default=_json_default))
             fh.write("\n")
             items.append(rec)
 
@@ -282,7 +289,7 @@ def export_iteminfo_lossy(game_dir: str, out_dir: Path) -> list[dict]:
     jsonl_path = out_dir / "items.jsonl"
     with jsonl_path.open("w", encoding="utf-8") as fh:
         for it in items:
-            fh.write(json.dumps(it, ensure_ascii=False, separators=(",", ":")))
+            fh.write(json.dumps(it, ensure_ascii=False, separators=(",", ":"), default=_json_default))
             fh.write("\n")
     print(f"  -> {jsonl_path.name}  ({jsonl_path.stat().st_size:,}B)")
 
@@ -473,7 +480,7 @@ def export_iteminfo_header(
             rec["_anchor_off"] = row.offset
             rec["_anchor_size"] = end - row.offset
             rec["_status"] = status
-            fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
+            fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":"), default=_json_default))
             fh.write("\n")
             items.append(rec)
 
