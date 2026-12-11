@@ -35,6 +35,10 @@ The fastest "did Pearl Abyss break anything?" loop:
     uv run python scripts\extract_gamedata_bin.py --version <new>-dlc_01 --game-dir "<install>\dlc\dlc_01" --paloc eng --out "<archive>\<new>\dlc_01"
     ```
 
+    Keep the new build's exe too, beside the archive: copy `<install>\bin64\CrimsonDesert.exe`
+    (only the exe; ~325 MB) to `<exe archive>\<new>\bin64\`. It is the `--old-exe` that
+    `update_ce_aob.py` compares the next patch against (step 1), and once Steam patches it is gone.
+
     Then append a `<new>` entry to that folder's `README.txt`. This is the
     step that makes every later question answerable, because the previous
     version's install is gone the moment Steam patches. **On 2.01 this got
@@ -69,6 +73,9 @@ The fastest "did Pearl Abyss break anything?" loop:
     ```
 
     and add the new `(dir, body_ext, header_ext)` triple to the front of `BIN_LAYOUTS` in [`gamedata_layout.py`](gamedata_layout.py) and `LAYOUTS` in `src/binary/gamedata_layout.rs` (plus `PALOC_ROOT` handling if localization moved too). Everything downstream picks it up.
+
+    Then check the table's scripts against the new build, offline: `uv run --with iced-x86 python scripts\update_ce_aob.py --ct <CrimsonDesert.CT> --old-exe <exe archive>\<prev>\bin64\CrimsonDesert.exe` reads both exes from disk (the code on disk is what CE sees; Denuvo does not encrypt it) and writes `out\ce_aob_report.txt`. Per AOB: `OK` (one hit, the overwritten instructions and their context unchanged), `CHECK`, `MULTI`, `MISSING` (with relocation candidates and a suggested unique AOB) or `BROKEN` (no hit in the old exe either). Read the non-`OK` ones side by side, then rerun with `--write` (plus `--accept <NAME>` for the ones checked by hand) to regenerate their `ORIGINAL CODE` comments and the addresses in the `reassemble` comments; AOB patterns and code are left to the maintainer. A point in the second executable section (Denuvo's) moves anywhere and can be rewritten in places: on 2.07 `INJECT_ITEM_REMOVE_NO_DEC` moved −0x897550 and the obfuscated store after it became a plain `mov dword [r11],0`, which took away the last byte of its AOB. That the scripts still behave is only seen in the game.
+
 2. Optional but cheap: run `cargo test --lib --features c_abi -- --test-threads=4` (the thread cap is a precaution from the old skill-probe allocation, fixed in `a9d7012`). The live tests skip only when the install is absent; an install that is present but unreadable, or in a layout `gamedata_layout` does not know, fails them, and so does a skill raw-fallback rate over 20%. A red run on a new patch is the drift to look at, not noise.
 3. If iteminfo regressed (`fail > 0` or `leftover > 0`), follow "Investigation order" below.
 4. If skill regressed, **first run the per-entry diagnostic** — `SkillData::parse` aborts on the first bad entry, which cannot distinguish one odd new skill from systematic drift:
@@ -94,6 +101,7 @@ The fastest "did Pearl Abyss break anything?" loop:
 The maintainer works on two Windows PCs, and these notes describe where things live on them (see also "Working conventions" in the root [`CLAUDE.md`](../CLAUDE.md)).
 
 - **Version archive** (the step-0 output): on the PC with Google Drive mounted it is `G:\我的雲端硬碟\temp\Crimson Desert\bin_backup\<ver>\`, flat bins one folder per version, `paloc\eng\` from 2.02 and a `dlc_01\` subfolder (with its own `paloc\eng\`) from 2.04. That PC has no `X:` drive, so pass `--out "G:/我的雲端硬碟/temp/Crimson Desert/bin_backup/<ver>"` to `extract_gamedata_bin.py`. Append each new version to `bin_backup\README.txt`. Older baselines (1.13.01, 1.15, 1.16, loose `iteminfo.<ver>.pabgb` copies) used other layouts and some exist only on the other PC. **On the PC with an `X:` drive** (no Google Drive) the archive is `X:\Crimson Desert\gamedata-bin\<ver>\` with its own `README.txt`: 1.03.01 through 2.07 (2.04.08, 2.05.01 and 2.06.01 included) as of 2026-12-11. There `$env:CRIMSON_GAMEDATA_BIN = "X:\Crimson Desert\gamedata-bin"` is the default and no `--out` is needed.
+- **Exe archive** (for `update_ce_aob.py`): on the `X:` PC `X:\Crimson Desert\exe-backup\<ver>\bin64\CrimsonDesert.exe`, 2.06.01 and 2.07 as of 2026-12-11 (the 2.06.01 folder holds the whole `bin64`; the exe alone is enough).
 - **G: is a Google Drive stream.** `ls -la` on one version folder took minutes and `du -sb` timed out; walk it with Python `os.scandir` and hash with `read_bytes` instead (~30 s for a whole version).
 - **Dating the install and spotting a queued patch:** `D:\SteamLibrary\steamapps\appmanifest_3321460.acf`. `lastupdated` is the epoch of the last Steam patch and `buildid` the build; a queued patch shows `StateFlags 6` plus `TargetBuildID`, `BytesToDownload` and `ScheduledAutoUpdate`. The top-level group folders' mtimes show which groups a patch rewrote. Builds seen: 2.02 = 25246367, 2.03 = 25381195, 2.04 = 26345091, 2.05 = 26636972, 2.05.01 = 26776744, 2.06 = 26949954, 2.06.01 = 27031466, 2.07 = 27279318.
 - **Python and Lua:** the X: PC has no global Python (as of 2026-11-29); `uv` manages all of it (see Development in the root [`CLAUDE.md`](../CLAUDE.md)). Lua 5.4 is gone there too: run CE Lua in Cheat Engine itself, or install Lua 5.3, the version CE uses.
