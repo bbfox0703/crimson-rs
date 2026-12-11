@@ -31,7 +31,31 @@ For every `aobscanmodule(NAME,$process,<pattern>)` in every AA script:
 
 Statuses: `OK` (one hit, region and context hold), `CHECK` (one hit, but the
 region or context changed), `MULTI` (several hits; CE takes the first),
-`MISSING` (no hit), `BROKEN` (no hit in the old exe either).
+`MISSING` (no hit), `UPDATED` (no hit in the old exe, and one in the new
+one, where the comment block already is: the AOB and its comment were
+already changed for the new build), `BROKEN` (no hit in the old exe
+otherwise).
+
+**Stub hooks.** A function Denuvo moved into its section keeps a stub at its
+old address in the main section: a 5-byte `jmp` into the moved body, then
+filler bytes that differ in every build, so no AOB can match the stub itself.
+A script hooks such a stub by finding it through callers, in a Lua block that
+declares
+
+    local hook = 'NAME'
+    local callers = {
+      {'<AOB ending in E8 ?? ?? ?? ??>', 0x<offset of that call>},
+      ...
+    }
+
+and registers `NAME` at the call's target. Each caller is checked like an
+AOB (its context is compared at the call), the call has to reach a `jmp`
+stub in both builds, and the function the stub jumps to is compared as a
+whole. The comment block of a stub hook is generated in full: the first
+caller that hits, the stub between the injection markers, and the whole
+function it jumps to. Callers inside the Denuvo section call the moved body
+directly and never pass the stub, so a stub hook sees only the main
+section's calls.
 
 With `--write`, every `OK` script (and every name passed to `--accept`) gets
 its `ORIGINAL CODE` comment block regenerated from the new exe, with the same
@@ -297,8 +321,11 @@ def suggest_aob(img: Image, point: int) -> str | None:
 # --------------------------------------------------------------- the CT
 
 class Aob:
-    def __init__(self, script: "Script", name: str, pattern: str):
+    def __init__(self, script: "Script", name: str, pattern: str, call_at: int | None = None):
         self.script, self.name, self.pattern = script, name, pattern
+        self.call_at = call_at              # stub hook: offset of the call in the caller AOB
+        self.old_call: int | None = None
+        self.new_call: int | None = None
         self.offsets: set[int] = set()      # instruction starts the script relies on
         self.ends: set[int] = set()         # byte ends readmem relies on
         self.db: bytes | None = None
@@ -316,6 +343,8 @@ class Script:
         self.blocks: list[re.Match] = []
 
 
+STUB_HOOK_RX = re.compile(r"local hook\s*=\s*'(\w+)'\s*\r?\n\s*local callers\s*=\s*\{(.*?)\r?\n\s*\}", re.S)
+CALLER_RX = re.compile(r"\{\s*'([0-9A-Fa-f? ]+?)'\s*,\s*0x([0-9A-Fa-f]+)\s*\}")
 BLOCK_RX = re.compile(r"\{\s*\r?\n// ORIGINAL CODE - INJECTION POINT: "
                       + re.escape(MODULE) + r"\+([0-9A-F]+)\r?\n.*?\r?\n\}", re.S)
 LINE_RX = re.compile(r"^" + re.escape(MODULE) + r"\+([0-9A-F]+): ((?:[0-9A-F]{2} )+)", re.M)
@@ -333,6 +362,9 @@ def parse_ct(text: str) -> list[Script]:
         sc = Script(desc, m.start(1), m.end(1), m.group(1))
         for a in re.finditer(r"aobscanmodule\(\s*(\w+)\s*,\s*\$process\s*,\s*([0-9A-Fa-f? ]+?)\s*\)", sc.body):
             sc.aobs.append(Aob(sc, a.group(1), a.group(2)))
+        for h in STUB_HOOK_RX.finditer(sc.body):
+            for c in CALLER_RX.finditer(h.group(2)):
+                sc.aobs.append(Aob(sc, h.group(1), c.group(1), int(c.group(2), 16)))
         for aob in sc.aobs:
             n = re.escape(aob.name)
             for r in re.finditer(r"readmem\(\s*" + n + r"(?:\+([0-9A-Fa-f]+))?\s*,\s*\$([0-9A-Fa-f]+)\s*\)", sc.body):
@@ -357,7 +389,7 @@ def assign_blocks(sc: Script) -> None:
             aob.block = same[0]
         elif len(sc.blocks) == len(sc.aobs):
             aob.block = sc.blocks[i]
-        elif len(sc.aobs) == 1 and sc.blocks:
+        elif len({a.name for a in sc.aobs}) == 1 and sc.blocks:
             aob.block = sc.blocks[0]
 
 
@@ -396,27 +428,104 @@ def region_diff(old: Image, new: Image, aob: Aob, new_pt: int) -> list[str]:
     return problems
 
 
-def relocate(old: Image, new: Image, aob: Aob, near: bool) -> list[tuple[float, int]]:
-    """Candidate new points, best context first. `near` limits the search to
-    just below and above the old point; otherwise the whole exe is searched."""
-    ref = window(old, aob.old_pt)
-    k = next((i for i, x in enumerate(ref) if x.rva == aob.old_pt), 0)
-    lo, hi = (aob.old_pt - RELOC_BELOW, aob.old_pt + RELOC_ABOVE) if near else (0, 1 << 40)
+def relocate(old: Image, new: Image, pt: int, near: bool) -> list[tuple[float, int]]:
+    """Candidate new points for the old point `pt`, best context first. `near`
+    limits the search to just below and above it; otherwise the whole exe is
+    searched."""
+    ref = window(old, pt)
+    k = next((i for i, x in enumerate(ref) if x.rva == pt), 0)
+    lo, hi = (pt - RELOC_BELOW, pt + RELOC_ABOVE) if near else (0, 1 << 40)
     cands: set[int] = set()
     for s in range(max(0, k - 8), min(len(ref) - 4, k + 8) + 1):
         piece = ref[s:s + 4]
         rx = re.compile(masked_pattern(piece), re.S)
         for hit in new.scan(rx, lo, hi, limit=30):
-            cands.add(hit + aob.old_pt - piece[0].rva)
+            cands.add(hit + pt - piece[0].rva)
     scored = sorted(((similarity(ref, window(new, c)), c) for c in cands), reverse=True)
     return [x for x in scored if x[0] >= 0.5][:3]
 
 
+def stub_of(img: Image, call: int) -> int | None:
+    """The `jmp` stub a `call` at `call` reaches, or None."""
+    b = img.read(call, 5)
+    if len(b) != 5 or b[0] != 0xE8:
+        return None
+    stub = call + 5 + struct.unpack("<i", b[1:])[0]
+    return stub if img.read(stub, 1) == b"\xE9" else None
+
+
+def jmp_target(img: Image, stub: int) -> int:
+    return stub + 5 + struct.unpack("<i", img.read(stub + 1, 4))[0]
+
+
+def function_body(img: Image, rva: int, limit: int = 400) -> list[Ins]:
+    """A function's instructions up to the `int3` padding after it."""
+    seq = decode(img, rva, until=rva + 0x1000)
+    for i, ins in enumerate(seq):
+        if ins.raw == b"\xCC":
+            return seq[:i]
+    return seq[:limit]
+
+
+def analyse_stub(old: Image, new: Image, aob: Aob) -> None:
+    rx = aob_regex(aob.pattern)
+    oh, nh = old.scan(rx, limit=5), new.scan(rx, limit=5)
+    if not oh or stub_of(old, oh[0] + aob.call_at) is None:
+        aob.status = "BROKEN"
+        aob.notes.append("caller: no hit in the old exe, or its call there does not reach a jmp stub")
+        return
+    aob.old_call = oh[0] + aob.call_at
+    aob.old_pt = stub_of(old, aob.old_call)
+    if len(oh) > 1:
+        aob.notes.append(f"caller: old exe has {len(oh)} hits as well")
+    if not nh:
+        aob.status = "MISSING"
+        found = relocate(old, new, aob.old_call, near=True) or relocate(old, new, aob.old_call, near=False)
+        for score, c in found:
+            ok = stub_of(new, c) is not None
+            sug = suggest_aob(new, c)
+            aob.notes.append(f"caller candidate +{c:X} ({c - aob.old_call:+X}), context {score:.0%}"
+                             + ("" if ok else ", does not call a jmp stub")
+                             + (f"; unique AOB with the call at +0: {sug}" if sug and ok else ""))
+        if not found:
+            aob.notes.append("no caller candidate found")
+        return
+    aob.new_call = nh[0] + aob.call_at
+    aob.new_pt = stub_of(new, aob.new_call)
+    if aob.new_pt is None:
+        aob.status = "CHECK"
+        aob.notes.append(f"caller +{aob.new_call:X}: the call no longer reaches a jmp stub")
+        return
+    ctx = similarity(window(old, aob.old_call), window(new, aob.new_call))
+    fo, fn = jmp_target(old, aob.old_pt), jmp_target(new, aob.new_pt)
+    fsim = similarity(function_body(old, fo), function_body(new, fn))
+    aob.notes.append(f"caller +{aob.old_call:X} -> +{aob.new_call:X}, context {ctx:.0%}")
+    aob.notes.append(f"stub +{aob.old_pt:X} -> +{aob.new_pt:X} ({aob.new_pt - aob.old_pt:+X}); "
+                     f"function +{fo:X} -> +{fn:X}, {fsim:.0%} the same")
+    problems = region_diff(old, new, aob, aob.new_pt)
+    aob.notes += problems
+    if len(nh) > 1:
+        aob.status = "MULTI"
+        aob.notes.append(f"caller: {len(nh)} hits: {', '.join(f'+{h:X}' for h in nh)}; the script takes the first")
+    elif problems or ctx < OK_CONTEXT or fsim < OK_CONTEXT:
+        aob.status = "CHECK"
+    else:
+        aob.status = "OK"
+
+
 def analyse(old: Image, new: Image, aob: Aob) -> None:
+    if aob.call_at is not None:
+        analyse_stub(old, new, aob)
+        return
     rx = aob_regex(aob.pattern)
     oh, nh = old.scan(rx, limit=5), new.scan(rx, limit=5)
     blk_pt = int(aob.block.group(1), 16) if aob.block else None
     aob.old_pt = oh[0] if oh else None
+    if not oh and len(nh) == 1 and blk_pt == nh[0]:
+        aob.status = "UPDATED"
+        aob.new_pt = nh[0]
+        aob.notes.append(f"one hit in the new exe only (+{nh[0]:X}): the AOB was already changed for the new build")
+        return
     if not oh:
         aob.status = "BROKEN"
         aob.notes.append(f"no hit in the old exe either; new exe hits: {', '.join(f'+{h:X}' for h in nh) or 'none'}")
@@ -440,9 +549,9 @@ def analyse(old: Image, new: Image, aob: Aob) -> None:
             aob.status = "OK"
     else:
         aob.status = "MISSING"
-        found = relocate(old, new, aob, near=old.section_of(aob.old_pt) == 0)
+        found = relocate(old, new, aob.old_pt, near=old.section_of(aob.old_pt) == 0)
         if not found:
-            found = relocate(old, new, aob, near=False)
+            found = relocate(old, new, aob.old_pt, near=False)
         for score, c in found:
             sug = suggest_aob(new, c)
             aob.notes.append(f"candidate +{c:X} ({c - aob.old_pt:+X}), context {score:.0%}"
@@ -527,6 +636,29 @@ def render_block(img: Image, block_text: str, point: int) -> tuple[str, bool]:
     return nl.join(out), approx
 
 
+STUB_BEFORE, STUB_AFTER = 8, 3
+
+
+def render_stub_block(img: Image, block_text: str, call: int, stub: int) -> str:
+    """The whole comment block of a stub hook: the caller, the stub between the
+    injection markers, and the function the stub jumps to."""
+    nl = "\r\n" if "\r\n" in block_text else "\n"
+    pre, _ = before(img, call, STUB_BEFORE)
+    target = jmp_target(img, stub)
+    out = ["{", f"// ORIGINAL CODE - INJECTION POINT: {MODULE}+{stub:X}", "",
+           "// A caller (the first AOB in the script's callers list); its call goes to the stub."]
+    out += [xml_escape(i.line()) for i in pre + decode(img, call, 1 + STUB_AFTER)]
+    out += ["", "// The stub in the main code section: a jmp into the Denuvo section,",
+            "// followed by filler bytes that differ in every build.",
+            "// ---------- INJECTING HERE ----------",
+            xml_escape(decode(img, stub, 1)[0].line()),
+            "// ---------- DONE INJECTING  ----------", "",
+            "// The function it jumps to. Callers inside the Denuvo section call it directly."]
+    out += [xml_escape(i.line()) for i in function_body(img, target)]
+    out.append("}")
+    return nl.join(out)
+
+
 def xml_escape(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -534,7 +666,8 @@ def xml_escape(s: str) -> str:
 def format_fidelity(old: Image, aob: Aob) -> tuple[int, int] | None:
     """Lines of the existing block reproduced from the old exe, when the block
     belongs to the old build."""
-    if not aob.block or aob.old_pt is None or int(aob.block.group(1), 16) != aob.old_pt:
+    if (aob.call_at is not None or not aob.block or aob.old_pt is None
+            or int(aob.block.group(1), 16) != aob.old_pt):
         return None
     text = aob.block.group(0)
     if any(old.read(int(a, 16), len(bytes.fromhex(b))) != bytes.fromhex(b)
@@ -617,6 +750,8 @@ def main() -> None:
             rx = aob_regex(aob.pattern)
             oh = old.scan(rx, limit=1)
             aob.old_pt = oh[0] if oh else None
+            if oh and aob.call_at is not None:
+                aob.old_pt = stub_of(old, oh[0] + aob.call_at)
         assign_blocks(sc)
         for aob in sc.aobs:
             analyse(old, new, aob)
@@ -651,7 +786,15 @@ def main() -> None:
             for aob in sc.aobs:
                 if aob.new_pt is None or not (aob.status == "OK" or aob.name in args.accept):
                     continue
-                if aob.block is not None:
+                if aob.name in written:
+                    continue
+                if aob.block is not None and aob.call_at is not None:
+                    target = next((b for b in BLOCK_RX.finditer(body) if b.group(0) == aob.block.group(0)), None)
+                    if target is None:
+                        continue
+                    new_blk = render_stub_block(new, target.group(0), aob.new_call, aob.new_pt)
+                    body = body[:target.start()] + new_blk + body[target.end():]
+                elif aob.block is not None:
                     target = next((b for b in BLOCK_RX.finditer(body) if b.group(0) == aob.block.group(0)), None)
                     if target is None:
                         continue
