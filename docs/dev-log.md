@@ -25,6 +25,54 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-17 — Crimson Desert 2.07.02: content only; three row pins moved; the CE table's credits version is stamped
+
+Paver `2/7/2`, build `0x019cf167`, `dlc_01` revision 15, Steam build 27464221 (2026-12-17). No parser code
+changed, and `PARSER_MIN_GAMEDATA_PATCH` stays 0.
+
+- **How it was checked:** the 2.07.02 tables, English PALOC and exe are archived and compared with 2.07.01
+  by hash. Unlike 2.07.01, group `0008` was rewritten: 245 of 277 base static-info files, 173 of 223
+  `dlc_01` files and 28 of 45 English PALOC files are byte-identical. Every changed table still parses and
+  round-trips; only row-count pins and two `KNOWN_BODY` rows tripped.
+- **iteminfo:** five base rows were added at rows 1,171–1,175 (1007082–1007086, Christmas tree and gift box
+  props), also in `iteminfo.dlc_01`, and one DLC-only row (1007081 `Item_BlackMarket_Ocean_SmuggleBox`).
+  No existing base row changed; 80 `iteminfo.dlc_01` rows changed values at the same size.
+  `export_for_ce.py` gives base `ok=7,073`, `dlc_01` `ok=1,296`, `leftover=0 fail=0`.
+- **Pins moved:** `globalgameevent` 191 → 194 rows. The `RoyalSupply` group (0x4241) was reworked:
+  `RoyalSupply_Dem` (0x4309) and `_Del` (0x430a) were removed, and `_Her_Dem`, `_Her_Dem_Del`,
+  `_Her_Dem_Del_Var`, `_Her_Var` and `_Her_Dem_Var` added. Every row is still in a known group, and the group
+  key and paloc offsets read as before. The two `KNOWN_BODY` tables now pin `_Her_Dem` and
+  `_Her_Dem_Del_Var` in place of the removed rows. `itemgroupinfo` 1,688 → 1,689, `stringinfo` 33,861 →
+  33,866.
+- **Key lists:** `gamedata-keys-2.07.02/` (65 files, 237,171 keys); also changed: stageinfo +3,
+  gimmickinfo +5, `storeinfo.dlc_01` 247 → 315, `stringinfo.dlc_01` +25. `storeinfo` (+99 KB) and
+  `factionnode` (−27 KB) changed inside rows only. `dump_item_keys.py`, at the title screen, read 8,369
+  keys (owner count 8,369) equal to the header order, and wrote `keys-2.07.02.txt` /
+  `keys-2.07.02-dlc_01.txt` (7,073 + 1,296) and `keys.txt`.
+- **CE table:** 7,193 CE item IDs moved (every base key after row 1,170, and the DLC-only ones).
+  `update_ce_table.py` rewrote the 16 item defines in two scripts and the dropdowns, with 0 warnings, and
+  the ranges keep their members. Names: the English "Ledgermain" items became "Legerdemain"; a few
+  items were renamed in Italian, Brazilian Portuguese, Spanish and Traditional Chinese.
+- **Credits version:** the maintainer added the game version to the table's last group header
+  (`"Crimson Desert v2.07.01 / <site> / CE 7.6+"`). `update_ce_table.py` now sets it with the stamp and
+  reports it, and leaves a header without a version alone.
+- **AOBs:** against the 2.07.01 exe: 22 OK, the pet-friendship AOB MULTI as before, and
+  `INJECT_ITEM_REMOVE_NO_DEC` CHECK. It moved +0x2FE280 inside the Denuvo section. Read side by side,
+  the instructions from 0x50 bytes before the hook to the function's `int3` are the same, apart from
+  rip-relative addresses; the 72% context score comes from the filler after it. It was accepted and the
+  comments of 22 AOBs regenerated.
+- **Paths:** My-Cheat-Tables renamed its `Crimson Desert` folder to `Crimson Desert Enhanced`. The docs and
+  the usage lines of `update_ce_table.py`, `update_ce_aob.py` and `dump_item_keys.py` follow.
+- **Saves:** two saves written on 2.07.02 (slot102, slot107) decode with no undecoded range (1,078 and
+  1,091 blocks), and slot102 has the same schema as the 2.07.01 `slot0`.
+- **Archive:** `X:` and the Google Drive copy hold 2.07.02 (verified by hash). The Google Drive copy
+  dropped 2.06.01, which stays on `X:`, and now keeps 2.07, 2.07.01 and 2.07.02.
+- **Tests:** 456 passed, 0 failed, 48 ignored, with the live 2.07.02 install (7 failed before the pins moved); strict clippy clean.
+- **Not established:** that the CE scripts behave in 2.07.02, which is only seen in the game.
+- **CrimsonAtomtic:** refresh the vendored copy for the moved test pins; no API change, and the version
+  gate passes 2.07.02. A save that holds `RoyalSupply_Dem` or `_Del` (0x4309 / 0x430a) now shows an
+  unnamed global game event key.
+
 ## 2026-12-11 — Crimson Desert 2.07.01: content only; the item key dump ends at the array's count
 
 Paver `2/7/1`, build `0xa35cf97b`, `dlc_01` revision 14, Steam build 27311695 (2026-12-11). The patch
