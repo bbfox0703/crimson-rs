@@ -25,6 +25,36 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-17 — Crimson Desert 2.07.03: exe only; the item-remove AOB is its seven hooked bytes
+
+Paver `2/7/3`, build `0xb0b8a548`, `dlc_01` revision 16, Steam build 27471360, installed 2 h 22 min after
+2.07.02. No code changed in this repo.
+
+- **How it was checked:** the patch rewrote groups `0010`, `0013`, `0014`, `meta` and the exe, not `0008`
+  (base or `dlc_01`). The archived tables and English PALOC are byte-identical to 2.07.02, and so are
+  the export (`ok=8,369 leftover=0 fail=0`), all 65 key snapshots (`gamedata-keys-2.07.03/`) and the key
+  array `dump_item_keys.py` read from the running game (8,369 = its owner's count, the header order).
+  `keys-2.07.03*.txt` equal the 2.07.02 files; CE item IDs are unchanged.
+- **AOBs:** against the 2.07.02 exe, every main-section point stayed where it was (+0), and the
+  pet-friendship AOB is MULTI as before. `INJECT_ITEM_REMOVE_NO_DEC` was MISSING. Its point moved +0x1052A0
+  inside the Denuvo section, and the store after the hook, a plain `mov dword [r11],0` since 2.07, is
+  obfuscated again (`mov ebx,[rel]; add ebx,0x76B70001; mov [r11],ebx`). The table's AOB
+  (`?? 89 ?? 10 ?? 89 ?? ?? C7 ?? 00 00 00 00 48 83`) needed that store. The seven hooked bytes and the
+  code in the 0x50 bytes before them are unchanged, and the script replays only those seven bytes, so the
+  AOB became `48 89 53 10 4C 89 D8`: one hit in the 2.07, 2.07.01, 2.07.02 and 2.07.03 exes, and one in
+  the running game (AOBMaker `live hook-state`, read-only). Its `raw AOB` comment was regenerated from the
+  2.07.03 exe, and `update_ce_aob.py --write --accept` rewrote the comments of 22 AOBs. AOBMaker's
+  `ct check` gives the same result as `update_ce_aob.py` (CHECK 1, MULTI 1, OK 22).
+- **CE table:** `update_ce_table.py` set the stamp and the credits header to 2.07.03; nothing else moved.
+- **Saves:** slot102 and slot107, written on 2.07.03, decode with no undecoded range; slot102 has the
+  schema of the 2.07.01 `slot0`.
+- **Archive:** `X:` and the Google Drive copy hold 2.07.03 (verified by hash); the Google Drive copy dropped
+  2.07, which stays on `X:`, and keeps 2.07.01, 2.07.02 and 2.07.03.
+- **Tests:** 456 passed, 0 failed, 48 ignored, with the live 2.07.03 install.
+- **Not established:** that the CE scripts, `INJECT_ITEM_REMOVE_NO_DEC` included, behave in 2.07.03; that
+  is only seen in the game.
+- **CrimsonAtomtic:** nothing to do. No API or behaviour change, and the version gate passes 2.07.03.
+
 ## 2026-12-17 — Crimson Desert 2.07.02: content only; three row pins moved; the CE table's credits version is stamped
 
 Paver `2/7/2`, build `0x019cf167`, `dlc_01` revision 15, Steam build 27464221 (2026-12-17). No parser code
