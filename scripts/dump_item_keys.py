@@ -1,6 +1,6 @@
 """Dump the running game's item key array (CE item ID -> itemKey) to keys files.
 
-The Python twin of `My-Cheat-Tables\\Crimson Desert\\Dump in-game item key array.CEA`:
+The Python twin of `My-Cheat-Tables\\Crimson Desert Enhanced\\Dump in-game item key array.CEA`:
 same AOB, same array, same output, read from outside the game. The process is
 opened with PROCESS_VM_READ | PROCESS_QUERY_INFORMATION only and read with
 ReadProcessMemory; nothing is written to it.

@@ -74,7 +74,7 @@ Every diagnostic script accepts `--game-dir <path>` to point at the Crimson Dese
 # 1. Run the exporter. The order comes from the iteminfo headers (base, then DLC-only rows).
 uv run python scripts\export_for_ce.py
 # 2. Optional cross-check: re-dump the key array from the running game (CE: the standalone
-#    My-Cheat-Tables/Crimson Desert/Dump in-game item key array.CEA next to CrimsonDesert.CT) and pass it;
+#    My-Cheat-Tables/Crimson Desert Enhanced/Dump in-game item key array.CEA next to CrimsonDesert.CT) and pass it;
 #    the run reports whether it agrees. Since 2.06 the dump is the whole base + DLC array in one keys.txt,
 #    so --dlc-keys is not needed.
 uv run python scripts\export_for_ce.py --keys path\to\keys.txt
@@ -82,7 +82,7 @@ uv run python scripts\export_for_ce.py --keys path\to\keys.txt
 #    uv run python scripts\export_for_ce.py --keys path\to\keys.txt --dlc-keys path\to\keys-dlc.txt
 # 3. Update the CE table itself: dropdowns, item defines, the item data table, the version stamp.
 #    Standard on every patch, also when the export did not change (no --dry-run).
-uv run python scripts\update_ce_table.py --ct "D:\Github\My-Cheat-Tables\Crimson Desert\CrimsonDesert.CT"
+uv run python scripts\update_ce_table.py --ct "D:\Github\My-Cheat-Tables\Crimson Desert Enhanced\CrimsonDesert.CT"
 #    If the parser can't read the new patch yet (items.jsonl has keys only), take max stack and
 #    inventory tab from the last archived version, matched by item key:
 uv run python scripts\update_ce_table.py --ct "...\CrimsonDesert.CT" --props-bin "X:\Crimson Desert\gamedata-bin\<prev>"
@@ -99,7 +99,7 @@ The table's conventions that make step 3 work:
 - An item define carries its key at the end of its comment: `define(Copper, #2075) // 銅幣/1`. The comment wins; a define without `/<key>` is left alone.
 - A range row is `dq <first>, <last>, <amount>, <force>`. Items the data table protects (Quest tab, Kuku tab, max stack 1, or not in the table) are skipped unless `<force>` is 1. Single-item exception rows always apply.
 - The "Item data table (auto-generated, do not edit)" record is replaced wholesale on every run, wherever it sits in the table. The two amount scripts assemble its script themselves (Lua `autoAssemble`), reloading it when the game process changes or the table text changed, so the record never needs ticking. (They used to set the record's `Active`, which stopped working once it was moved into a group with `moHideChildren` / `moDeactivateChildrenAsWell`; observed 2026-11-21, CE's reason not established.) A table without the record gets it as the first child of the "Crimson Desert  /  …" helper group.
-- The first record, `*** Item related scripts are aligned to game ver. <version> (checked <date>) ***`, is overwritten on every run, so a reader sees which patch the table was last checked against even when nothing moved. It covers the item data, not whether the scripts' AOBs still match. The version is `meta/0.paver`'s.
+- The first record, `*** Item related scripts are aligned to game ver. <version> (checked <date>) ***`, is overwritten on every run, so a reader sees which patch the table was last checked against even when nothing moved. It covers the item data, not whether the scripts' AOBs still match. The version is `meta/0.paver`'s. The credits group header at the end of the table, `"Crimson Desert v<version> / <site> / CE 7.6+"`, gets the same version when it carries one.
 - Keys the base game and the DLC share keep their base CE ID and base properties, the same as in the game's own key array.
 
 ### Investigate parser failures after a game patch
