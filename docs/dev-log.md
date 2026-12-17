@@ -25,6 +25,13 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-17 — 2.07.03: the item-remove script works in the game
+
+Correction to the "Not established" line of the 2.07.03 entry below: the maintainer ran
+`INJECT_ITEM_REMOVE_NO_DEC`, with its new AOB (the seven hooked bytes `48 89 53 10 4C 89 D8`), in
+2.07.03, and it works. The other CE scripts have not been reported on for 2.07.03. No code changed;
+CrimsonAtomtic: nothing to do.
+
 ## 2026-12-17 — Crimson Desert 2.07.03: exe only; the item-remove AOB is its seven hooked bytes
 
 Paver `2/7/3`, build `0xb0b8a548`, `dlc_01` revision 16, Steam build 27471360, installed 2 h 22 min after
