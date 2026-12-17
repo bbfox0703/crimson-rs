@@ -26,7 +26,9 @@ and rewrites the CE table (`CrimsonDesert.CT`) in place:
    nothing else moved. The version comes from `meta/0.paver`; without it the
    stamp stays as it was and the report warns. A table without the record
    gets one at the top. The stamp covers the item data (1-4) and does not say
-   that the scripts' AOBs still match.
+   that the scripts' AOBs still match. The version in the credits group
+   header at the end (`"Crimson Desert v<version> / ..."`) is set to the same
+   version when the header carries one.
 
 The old CE ID -> key mapping comes from the table itself (the current
 `ItemID.` list carries `/<key>` on every line), so no previous export is
@@ -43,7 +45,7 @@ the game's own key array. The archived tables are read with the installed
 that build still parses, i.e. the last patch, before the parser moves on.
 
 Usage:
-    uv run python scripts/update_ce_table.py --ct "D:/Github/My-Cheat-Tables/Crimson Desert/CrimsonDesert.CT"
+    uv run python scripts/update_ce_table.py --ct "D:/Github/My-Cheat-Tables/Crimson Desert Enhanced/CrimsonDesert.CT"
         [--out out] [--props-bin "<archive>/<prev>"]
         [--game-dir PATH] [--dry-run]
 
@@ -83,6 +85,8 @@ DATA_DESC_PREFIX = "Item data table (auto-generated"
 STAMP_RE = re.compile(
     r'(?<=<Description>)"\*\*\* Item related scripts are aligned to game ver\. [^"<]*"(?=</Description>)'
 )
+# The credits group header at the end of the table, `"Crimson Desert v2.07.01 / <site> / CE 7.6+"`.
+FOOTER_VERSION_RE = re.compile(r'(?<=<Description>"Crimson Desert v)\d+(?:\.\d+)+(?=[^"<]*"</Description>)')
 
 DROPDOWNS = [
     ("ItemID.", "output.txt"),
@@ -567,6 +571,13 @@ def stamp_version(ct: str, paver: str, rep: Report) -> str:
     elif n > 1:
         rep.warn(f"CT 有 {n} 筆版本註解，全部都更新了")
     rep.add(f"  {'新增' if n == 0 else '已覆寫'}: {text}")
+
+    old = FOOTER_VERSION_RE.findall(ct)
+    ct = FOOTER_VERSION_RE.sub(version, ct)
+    if old:
+        rep.add(f"  表尾版號: v{', v'.join(old)} -> v{version}")
+    else:
+        rep.add('  表尾沒有 "Crimson Desert v<版本>" 的群組標題，沒有更新')
     return ct
 
 

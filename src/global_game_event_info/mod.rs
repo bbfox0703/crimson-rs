@@ -182,9 +182,9 @@ mod tests {
         (0x426b, 0x4240, 73_027_328_934_593),  // Flood_Demenissian
         (0x426c, 0x4240, 73_031_623_901_889),  // Typhoon_Delesyian
         (0x4308, 0x4241, 0),                   // RoyalSupply_Her (no paloc ref)
-        (0x4309, 0x4241, 0),                   // RoyalSupply_Dem (no paloc ref)
-        (0x430a, 0x4241, 0),                   // RoyalSupply_Del (no paloc ref)
         (0x430b, 0x4241, 0),                   // RoyalSupply_Var (no paloc ref)
+        (0x448e, 0x4241, 0),                   // RoyalSupply_Her_Dem (no paloc ref)
+        (0x448d, 0x4241, 0),                   // RoyalSupply_Her_Dem_Del_Var (no paloc ref)
     ];
 
     fn find_table_bytes() -> Option<(Vec<u8>, Vec<u8>)> {
@@ -308,7 +308,7 @@ mod tests {
             return;
         };
         let entries = parse_global_game_event_info_lossy(&pabgb, &pabgh);
-        assert_eq!(entries.len(), 191, "expected 191 rows in 2.00 (was 188 in 1.08-1.18)");
+        assert_eq!(entries.len(), 194, "expected 194 rows in 2.07.02 (191 in 2.00-2.07.01, 188 in 1.08-1.18)");
         let by_key: std::collections::HashMap<u32, &str> =
             entries.iter().map(|e| (e.key, e.name.as_str())).collect();
         for &(k, expected) in KNOWN {
@@ -325,7 +325,7 @@ mod tests {
             return;
         };
         let entries = parse_global_game_event_info_lossy(&pabgb, &pabgh);
-        assert_eq!(entries.len(), 191);
+        assert_eq!(entries.len(), 194);
 
         let by_key: std::collections::HashMap<u32, &GlobalGameEventInfoEntry> =
             entries.iter().map(|e| (e.key, e)).collect();

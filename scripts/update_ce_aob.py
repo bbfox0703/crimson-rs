@@ -72,7 +72,7 @@ report goes to `out/ce_aob_report.txt`.
 
 Usage (the disassembler is a one-off package):
     uv run --with iced-x86 python scripts/update_ce_aob.py
-        --ct "D:/Github/My-Cheat-Tables/Crimson Desert/CrimsonDesert.CT"
+        --ct "D:/Github/My-Cheat-Tables/Crimson Desert Enhanced/CrimsonDesert.CT"
         --old-exe "<backup>/<old>/bin64/CrimsonDesert.exe"
         [--new-exe PATH | --game-dir PATH] [--write] [--accept NAME ...]
 """
