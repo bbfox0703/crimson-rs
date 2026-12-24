@@ -42,8 +42,8 @@ use crate::binary::paver::{
 /// - `INVALID_PATH` — `path` is not valid UTF-8.
 /// - `NOT_FOUND` — the resolved path doesn't exist.
 /// - `IO` — read failed for any other reason (permissions, etc).
-/// - `BODY_PARSE` — the file is shorter than 10 bytes. A longer 2.04 stamp with
-///   a DLC list reads fine, with `build` taken from its end.
+/// - `BODY_PARSE` — the file is neither the 10-byte stamp nor a 2.04+ stamp
+///   with a DLC list (whose `build` is taken from its end).
 /// - `PANIC` — internal panic (should never happen).
 ///
 /// # Safety
@@ -82,13 +82,14 @@ pub unsafe extern "C" fn crimson_paver_read_from_file(
         }
         let paver = match Paver::from_file(&resolved) {
             Ok(p) => p,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return error::NOT_FOUND;
+            Err(e) => {
+                return match e.kind() {
+                    std::io::ErrorKind::NotFound => error::NOT_FOUND,
+                    // What `Paver::from_bytes` returns for a short or unknown stamp.
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => error::BODY_PARSE,
+                    _ => error::IO,
+                };
             }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return error::BODY_PARSE;
-            }
-            Err(_) => return error::IO,
         };
         unsafe {
             *out_major = paver.major;
@@ -103,8 +104,8 @@ pub unsafe extern "C" fn crimson_paver_read_from_file(
 
 /// Parse a paver buffer already in memory (e.g. when the caller pulled
 /// the file through some other mechanism). Both the 10-byte stamp and the
-/// longer 2.04 one with a DLC list are read; other trailing bytes are tolerated
-/// so PA can add fields in a future version without breaking this surface.
+/// longer 2.04 one with a DLC list are read; any other length or layout is
+/// `BODY_PARSE`.
 ///
 /// Returns the same code set as [`crimson_paver_read_from_file`]
 /// minus the IO codes.
@@ -534,6 +535,8 @@ mod tests {
         std::fs::remove_dir(&stamp).unwrap();
         std::fs::write(&stamp, &PAVER_1_08_LIVE[..9]).unwrap();
         assert_eq!(read_file(&root_c), untouched(error::BODY_PARSE), "nine bytes");
+        std::fs::write(&stamp, [&PAVER_1_08_LIVE[..], &[0xEE; 6]].concat()).unwrap();
+        assert_eq!(read_file(&root_c), untouched(error::BODY_PARSE), "six unknown bytes behind the stamp");
     }
 
     #[test]

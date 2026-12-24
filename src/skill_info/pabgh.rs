@@ -82,23 +82,22 @@ pub fn write_pabgh(entries: &[SkillIndexEntry]) -> io::Result<Vec<u8>> {
 /// order as the input. The `end` of the last on-disk entry is the file
 /// length; for the rest, it's the offset of the entry that immediately
 /// follows it on disk (sorted by offset, regardless of on-disk index order).
+/// An offset past the file ends the entry before it at the file length, and
+/// gives its own entry a range that starts past its end, which no slice takes.
 pub fn entry_ranges(entries: &[SkillIndexEntry], pabgb_len: usize) -> Vec<(usize, usize)> {
-    // Sort indices by offset so we can compute end = next.offset.
-    let mut by_offset: Vec<usize> = (0..entries.len()).collect();
-    by_offset.sort_by_key(|&i| entries[i].offset);
+    let offsets: Vec<u32> = entries.iter().map(|e| e.offset).collect();
+    offset_ranges(&offsets, pabgb_len)
+}
 
-    let mut next_offset_at_idx = vec![pabgb_len; entries.len()];
+/// [`entry_ranges`] on bare offsets, for the headers whose keys are not `u32`.
+pub(crate) fn offset_ranges(offsets: &[u32], pabgb_len: usize) -> Vec<(usize, usize)> {
+    let mut by_offset: Vec<usize> = (0..offsets.len()).collect();
+    by_offset.sort_by_key(|&i| offsets[i]);
+    let mut ends = vec![pabgb_len; offsets.len()];
     for win in by_offset.windows(2) {
-        let curr_idx = win[0];
-        let next_idx = win[1];
-        next_offset_at_idx[curr_idx] = entries[next_idx].offset as usize;
+        ends[win[0]] = (offsets[win[1]] as usize).min(pabgb_len);
     }
-
-    entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.offset as usize, next_offset_at_idx[i]))
-        .collect()
+    offsets.iter().zip(ends).map(|(&start, end)| (start as usize, end)).collect()
 }
 
 #[cfg(test)]
@@ -142,6 +141,12 @@ mod tests {
         assert_eq!(ranges[0], (0, 200)); // a -> next is b
         assert_eq!(ranges[1], (800, 1000)); // c -> last on disk
         assert_eq!(ranges[2], (200, 800)); // b -> next is c
+    }
+
+    /// An offset past the file costs its own entry and no other.
+    #[test]
+    fn an_offset_past_the_file_leaves_the_entry_before_it() {
+        assert_eq!(offset_ranges(&[0, 10, 0x7fff_ffff, 40], 30), [(0, 10), (10, 30), (0x7fff_ffff, 30), (40, 30)]);
     }
 
     /// Bytes after the listed entries are refused, not dropped.

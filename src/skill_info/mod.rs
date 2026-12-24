@@ -34,6 +34,7 @@ pub(crate) mod post_buff;
 pub(crate) mod test_rows;
 
 pub use buff_data::{BuffData, BuffDataBody, SkillFormat, TailSizeCache};
+pub(crate) use pabgh::offset_ranges;
 pub use pabgh::{SkillIndexEntry, entry_ranges, parse_pabgh, write_pabgh};
 pub use post_buff::{EntryHead, Graph, PostBuff, ResourceItem, ResourceStat};
 
@@ -42,6 +43,14 @@ use std::io;
 use crate::binary::{BinaryRead, BinaryWrite};
 
 const PROBE_MAX_TAIL: usize = 500;
+
+/// Buffs one probe may walk over before it gives up and the entry stays raw.
+/// A bound against made-up tables: the 2.07.03 base table needs about 1,100.
+const PROBE_MAX_WALK: usize = 1_000_000;
+
+/// The flag of a null buff; 0 says a body follows. Any other value means the
+/// buff matrix is being read from the wrong place.
+const NULL_BUFF: u8 = 1;
 
 /// One skill entry. Carries enough to round-trip the original bytes.
 #[derive(Debug, Clone)]
@@ -109,7 +118,7 @@ pub fn probe_entry_failures(pabgh: &[u8], pabgb: &[u8]) -> io::Result<EntryFailu
         detect_format(pabgb, &index, &ranges)?
     };
 
-    let mut cache = TailSizeCache::new();
+    let mut cache = tail_sizes_of_single_buffs(pabgb, &ranges, format);
     let mut failures = Vec::new();
     for (i, &(start, end)) in ranges.iter().enumerate() {
         if start > end || end > pabgb.len() {
@@ -158,7 +167,7 @@ impl SkillData {
             None => detect_format(pabgb, &index, &ranges)?,
         };
 
-        let mut cache = TailSizeCache::new();
+        let mut cache = tail_sizes_of_single_buffs(pabgb, &ranges, format);
         let mut entries = Vec::with_capacity(index.len());
         for (i, &(start, end)) in ranges.iter().enumerate() {
             if start > end || end > pabgb.len() {
@@ -230,6 +239,32 @@ impl SkillData {
         }
         Ok((pabgh, pabgb))
     }
+}
+
+/// Tail sizes from the entries that hold exactly one buff, without an inline
+/// condition. There the tail is the one unknown; in an entry with several, a
+/// longer tail can swallow what follows it and still reach the entry's end. The first size found for a type stays.
+fn tail_sizes_of_single_buffs(pabgb: &[u8], ranges: &[(usize, usize)], format: SkillFormat) -> TailSizeCache {
+    let mut sizes = TailSizeCache::new();
+    for &(start, end) in ranges {
+        let Some(body) = pabgb.get(start..end).and_then(entry_body) else { continue };
+        let _ = learn_single_buff(body, format, &mut sizes);
+    }
+    sizes
+}
+
+/// Adds the tail size of `body`'s buff to `sizes` if it is the only one there.
+/// An error is an entry that does not read; the caller's own parse reports it.
+fn learn_single_buff(body: &[u8], format: SkillFormat, sizes: &mut TailSizeCache) -> io::Result<()> {
+    let mut p = 0;
+    post_buff::read_entry_head(body, &mut p)?;
+    if u32::read_from(body, &mut p)? != 1 || u32::read_from(body, &mut p)? != 1 || u8::read_from(body, &mut p)? != 0 {
+        return Ok(());
+    }
+    if buff_data::inline_condition_at(body, p, format)?.is_none() {
+        read_buff(body, p, (0, 0), format, sizes)?;
+    }
+    Ok(())
 }
 
 // ── Per-entry parse / write ───────────────────────────────────────────────
@@ -402,7 +437,13 @@ fn try_parse_buff_levels(
         let mut buffs = Vec::with_capacity(buff_count);
         for bi in 0..buff_count {
             let flag = u8::read_from(body, &mut p)?;
-            if flag != 0 {
+            if flag > NULL_BUFF {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("buff flag {flag} is neither 0 nor 1"),
+                ));
+            }
+            if flag == NULL_BUFF {
                 buffs.push(BuffData { flag, body: None });
                 continue;
             }
@@ -440,7 +481,8 @@ fn read_buff(
     } else {
         vec![None]
     };
-    let mut memo = RestMemo::new();
+    let mut budget = PROBE_MAX_WALK;
+    let mut known = RestWalk::new(&mut budget);
     for len in lengths {
         let mut q = p;
         let mut bd = match buff_data::read_common_base_with(body, &mut q, format, len) {
@@ -451,13 +493,13 @@ fn read_buff(
         let tid = bd.type_id;
         let tail_size = if let Some(&sz) = cache.get(&tid) {
             if probing
-                && !rest_fits(body, q + sz, remaining_buffs, remaining_levels, format, cache, &mut memo)
+                && !rest_fits(body, q + sz, remaining_buffs, remaining_levels, format, cache, &mut known)
             {
                 continue;
             }
             sz
         } else {
-            match probe_subclass_tail(body, q, remaining_buffs, remaining_levels, body_end, format, cache) {
+            match probe_subclass_tail(body, q, tid, remaining, format, cache, known.budget) {
                 Some(sz) => {
                     cache.insert(tid, sz);
                     sz
@@ -492,57 +534,42 @@ fn read_buff(
     ))
 }
 
-/// Try sizes 0..=PROBE_MAX_TAIL for the current buff's subclass tail. For
-/// each candidate, walk the *remaining* buffs (cache-only — won't recurse
-/// into another probe) and verify the post-buff section parses to body_end.
+/// Try sizes 0..=PROBE_MAX_TAIL for the subclass tail of the current buff, of
+/// type `type_id`. A candidate holds for every later buff of that type in the
+/// entry too; the other types come from `cache` (no nested probe). The first
+/// size with which the rest of the entry parses to its end wins.
 fn probe_subclass_tail(
     body: &[u8],
     p_after_common: usize,
-    remaining_buffs: usize,
-    remaining_levels: usize,
-    body_end: usize,
+    type_id: u8,
+    (remaining_buffs, remaining_levels): (usize, usize),
     format: SkillFormat,
     cache: &TailSizeCache,
+    budget: &mut usize,
 ) -> Option<usize> {
-    for try_sz in 0..=PROBE_MAX_TAIL {
-        let test_p = p_after_common + try_sz;
-        if test_p > body_end {
-            return None;
-        }
-        if try_parse_remaining_cache_only(
-            body,
-            test_p,
-            remaining_buffs,
-            remaining_levels,
-            body_end,
-            format,
-            cache,
-        ) {
-            return Some(try_sz);
-        }
+    let mut sizes = cache.clone();
+    (0..=PROBE_MAX_TAIL).take_while(|sz| p_after_common + sz <= body.len()).find(|&sz| {
+        sizes.insert(type_id, sz);
+        let at = p_after_common + sz;
+        rest_fits(body, at, remaining_buffs, remaining_levels, format, &sizes, &mut RestWalk::new(budget))
+    })
+}
+
+/// State of the [`rest_fits`] walks behind one candidate.
+struct RestWalk<'a> {
+    /// Results at the branch points, keyed by `(position, buffs left in the
+    /// level, levels left)`.
+    memo: std::collections::HashMap<(usize, usize, usize), bool>,
+    /// Buffs the probe may still walk over; at 0 nothing fits any more. Shared
+    /// by all candidates of one buff.
+    budget: &'a mut usize,
+}
+
+impl<'a> RestWalk<'a> {
+    fn new(budget: &'a mut usize) -> Self {
+        Self { memo: Default::default(), budget }
     }
-    None
 }
-
-/// Walk the remaining buffs + levels using only the existing cache (no
-/// nested tail probing), then check post-buff parses to body_end exactly.
-/// Returns true on a clean parse.
-fn try_parse_remaining_cache_only(
-    body: &[u8],
-    p: usize,
-    remaining_buffs: usize,
-    remaining_levels: usize,
-    body_end: usize,
-    format: SkillFormat,
-    cache: &TailSizeCache,
-) -> bool {
-    debug_assert_eq!(body_end, body.len());
-    rest_fits(body, p, remaining_buffs, remaining_levels, format, cache, &mut RestMemo::new())
-}
-
-/// Results of [`rest_fits`] at its branch points, keyed by
-/// `(position, buffs left in the level, levels left)`.
-type RestMemo = std::collections::HashMap<(usize, usize, usize), bool>;
 
 /// Whether the rest of the entry from `p` parses to the end of `body`: the
 /// buffs left in this level, the levels left, then the post-buff tail. Tail
@@ -557,7 +584,7 @@ fn rest_fits(
     mut levels_left: usize,
     format: SkillFormat,
     cache: &TailSizeCache,
-    memo: &mut RestMemo,
+    walk: &mut RestWalk,
 ) -> bool {
     let body_end = body.len();
     loop {
@@ -578,7 +605,12 @@ fn rest_fits(
         let Some(&flag) = body.get(p) else { return false };
         p += 1;
         buffs_left -= 1;
-        if flag != 0 {
+        let Some(left) = walk.budget.checked_sub(1) else { return false };
+        *walk.budget = left;
+        if flag > NULL_BUFF {
+            return false;
+        }
+        if flag == NULL_BUFF {
             continue;
         }
         match buff_data::inline_condition_at(body, p, format) {
@@ -593,7 +625,7 @@ fn rest_fits(
             }
             Ok(Some(_)) => {
                 let key = (p, buffs_left, levels_left);
-                if let Some(&v) = memo.get(&key) {
+                if let Some(&v) = walk.memo.get(&key) {
                     return v;
                 }
                 let mut fits = false;
@@ -603,12 +635,12 @@ fn rest_fits(
                         continue;
                     };
                     let Some(&sz) = cache.get(&bd.type_id) else { continue };
-                    if q + sz <= body_end && rest_fits(body, q + sz, buffs_left, levels_left, format, cache, memo) {
+                    if q + sz <= body_end && rest_fits(body, q + sz, buffs_left, levels_left, format, cache, walk) {
                         fits = true;
                         break;
                     }
                 }
-                memo.insert(key, fits);
+                walk.memo.insert(key, fits);
                 return fits;
             }
         }
@@ -668,8 +700,8 @@ fn detect_format(
             }
             let Ok(flag) = u8::read_from(body, &mut p) else { continue };
             if flag != 0 {
-                // First buff is null — can't probe with this entry.
-                break;
+                // First buff is null: nothing to probe in this entry.
+                continue;
             }
             // Read common base under `candidate` starting after the flag
             // byte. We don't propagate errors — this is just a probe.
@@ -831,7 +863,7 @@ mod tests {
     }
 
     /// A tail size found on one entry serves every later buff of the type: the
-    /// second entry has two such buffs, which a probe alone cannot split.
+    /// second entry has two such buffs, between null buffs and another type.
     #[test]
     fn tail_size_found_once_is_reused() {
         let one = entry(matrix(&[&[plain_buff(5, &[1, 2, 3])]]));
@@ -851,11 +883,29 @@ mod tests {
             [vec![Some((5, vec![4, 5, 6])), None, Some((5, vec![7, 8, 9]))], vec![], vec![None, Some((6, vec![0xEE]))]]
         );
 
-        // The other way round the sizes are not known yet: the first entry
-        // keeps its matrix raw, and still writes back.
+        // The entry order does not matter.
         let data = parse(&table(&[many, one]));
-        assert!(data.entries[0].buff_level_list.is_none());
+        assert_eq!(buffs(&data, 0)[2][1].unwrap().subclass_tail, [0xEE]);
         assert_eq!(buffs(&data, 1)[0][0].unwrap().subclass_tail, [1, 2, 3]);
+    }
+
+    /// An entry with several buffs of a type seen nowhere else splits into
+    /// all of them: one long tail over the second buff also reaches the end.
+    #[test]
+    fn a_tail_does_not_swallow_the_next_buff() {
+        let twice = entry(matrix(&[&[plain_buff(6, &[1]), plain_buff(6, &[2])]]));
+        let tails = |entries: &[Vec<u8>]| {
+            let data = parse(&table(entries));
+            buffs(&data, 0)[0].iter().map(|b| b.map(|b| b.subclass_tail.clone())).collect::<Vec<_>>()
+        };
+        let want = [Some(vec![1]), Some(vec![2])];
+        assert_eq!(tails(std::slice::from_ref(&twice)), want);
+        assert_eq!(tails(&[twice, entry(matrix(&[&[plain_buff(6, &[9])]]))]), want);
+
+        // Two unknown types, the last tail byte 1 (which reads as a null
+        // buff): a later entry with one buff settles the first type's size.
+        let mixed = entry(matrix(&[&[plain_buff(6, &[1]), plain_buff(7, &[1])]]));
+        assert_eq!(tails(&[mixed, entry(matrix(&[&[plain_buff(6, &[9])]]))]), [Some(vec![1]), Some(vec![1])]);
     }
 
     /// Bytecode lengths are found together with an unknown tail size, and for
@@ -890,8 +940,8 @@ mod tests {
     fn unresolvable_matrix_falls_back_to_its_raw_bytes() {
         let known = entry(matrix(&[&[plain_buff(5, &[1, 2, 3])]]));
         let fill = |n| vec![0xF7u8; n];
-        // The last byte before the tail is 0 where a buff precedes the bad one:
-        // any other value reads as the flag of a null buff.
+        // The last byte before the tail is not 1 where a buff precedes the bad
+        // one: a 1 reads as the flag of a null buff.
         let bad_tag = buff(SkillFormat::InlineCondition, 5, &[2], &[1, 2, 0]);
         // The count of `field_96_list`, just ahead of its first element.
         let mut huge_list = plain_buff(5, &[1, 2, 3]);
@@ -907,10 +957,10 @@ mod tests {
             ("condition tag 2 behind an unknown type", matrix(&[&[plain_buff(6, &[1]), bad_tag]])),
             // Type 5 takes three bytes elsewhere in the table.
             ("a longer tail than the known size", matrix(&[&[plain_buff(5, &[1, 2, 3, 0xF7])]])),
-            ("two buffs of an unknown type", matrix(&[&[plain_buff(6, &[0]), plain_buff(6, &[0])]])),
+            ("two buffs of unknown types", matrix(&[&[plain_buff(6, &[0]), plain_buff(7, &[0])]])),
             ("a condition no length fits", matrix(&[&[
                 buff(SkillFormat::InlineCondition, 8, &[1, 9, 9], &[0]),
-                buff(SkillFormat::InlineCondition, 8, &[1, 9, 9], &[0]),
+                buff(SkillFormat::InlineCondition, 9, &[1, 9, 9], &[0]),
             ]])),
         ];
         for (what, m) in cases {
@@ -958,6 +1008,19 @@ mod tests {
         }
     }
 
+    /// Zeros read as one plain buff after another, so every pair of a bytecode
+    /// length and a tail size starts a long walk. The walk budget ends the
+    /// probe, and the entry stays raw.
+    #[test]
+    fn a_probe_that_walks_too_far_gives_up() {
+        let mut first = vec![0u8; 2 + 4 + 4 + 1 + 1 + 3 * 8 + 4 + 4 + 1];
+        first.push(1);
+        first.extend(vec![0u8; 20_000]);
+        let m = le![1u32, 200u32, first];
+        let data = parse(&table(&[entry(m)]));
+        assert!(data.entries[0].buff_raw_fallback.is_some());
+    }
+
     /// The probe tries tails up to 500 bytes.
     #[test]
     fn tail_longer_than_the_probe_limit_falls_back() {
@@ -988,6 +1051,13 @@ mod tests {
         assert_eq!(data.format, SkillFormat::NoField58);
         let b = buffs(&data, 0)[0][0].unwrap();
         assert_eq!((b.field_56, b.field_58, b.field_60, b.field_136), (56, None, 60, 136));
+
+        // A null first buff says nothing about the format.
+        let null = entry(matrix(&[&[vec![1u8]]]));
+        let b = buff(SkillFormat::NoField58, 5, &le![60u32], &[1, 2]);
+        let data = parse(&legacy(&[null, entry(matrix(&[&[b]]))]));
+        assert_eq!(data.format, SkillFormat::NoField58);
+        assert_eq!(buffs(&data, 1)[0][0].unwrap().subclass_tail, [1, 2]);
 
         // An all-zero base also reads one byte longer, but with no tail behind
         // it that byte is missing from the fields after the matrix.

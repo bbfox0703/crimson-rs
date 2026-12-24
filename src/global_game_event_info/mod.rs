@@ -62,17 +62,16 @@ pub fn parse_global_game_event_info_lossy(
     if pabgh.len() != 2 + count * 6 {
         return Vec::new();
     }
+    let (keys, offsets): (Vec<u16>, Vec<u32>) = pabgh[2..]
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .map(|e| (u16::from_le_bytes([e[0], e[1]]), u32::from_le_bytes([e[2], e[3], e[4], e[5]])))
+        .unzip();
+    let ranges = crate::skill_info::offset_ranges(&offsets, pabgb.len());
     let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let pos = 2 + i * 6;
-        let key16 = u16::from_le_bytes([pabgh[pos], pabgh[pos + 1]]);
-        let off = u32::from_le_bytes([
-            pabgh[pos + 2],
-            pabgh[pos + 3],
-            pabgh[pos + 4],
-            pabgh[pos + 5],
-        ]) as usize;
-        let Some(body) = pabgb.get(off..) else { continue };
+    for (key16, (start, end)) in keys.into_iter().zip(ranges) {
+        let Some(body) = pabgb.get(start..end) else { continue };
         let Some(head) = read_row_head(body, 2) else { continue };
         if head.key != u32::from(key16) || !(1..=128).contains(&head.name.len()) {
             continue;
@@ -460,6 +459,19 @@ mod tests {
                 .map(|e| (e.key, e.group_key, e.paloc_key))
                 .collect();
             assert_eq!(got, [(0x4258, 0x4240, 72_945_724_555_969), (0x4308, 0x4241, 0)]);
+        }
+    }
+
+    /// A row shorter than its layout has no group key or title; the next row's
+    /// bytes are not its own.
+    #[test]
+    fn a_short_row_does_not_read_into_the_next_one() {
+        use crate::test_synthetic::{row, table_206, table_legacy};
+        let rows = [row(0x10, "Event_Short", vec![0]), row(0x11, "Event_Next", vec![0, 0x40, 0x42])];
+        for (body, header) in [table_206(&rows, 2, 2), table_legacy(&rows, 2, 2)] {
+            let got: Vec<(u32, u32)> =
+                parse_global_game_event_info_lossy(&body, &header).iter().map(|e| (e.key, e.group_key)).collect();
+            assert_eq!(got, [(0x10, 0), (0x11, 0x4240)]);
         }
     }
 

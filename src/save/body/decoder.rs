@@ -472,6 +472,9 @@ fn is_placeholder_element(element: &ObjectBlock) -> bool {
     element.mask_bytes.is_empty() && element.fields.is_empty()
 }
 
+/// The parts of `region_start..region_end` no decoder claimed. A payload can
+/// lie outside the region (a locator pointing into another block); only its
+/// part inside counts.
 fn compute_undecoded_ranges(
     region_start: usize,
     region_end: usize,
@@ -484,6 +487,7 @@ fn compute_undecoded_ranges(
     let mut spans = Vec::new();
     let mut cursor = region_start;
     for (s, e) in decoded {
+        let s = s.min(region_end);
         if cursor < s {
             spans.push((cursor, s));
         }
@@ -1756,6 +1760,19 @@ mod tests {
         assert_eq!((b.fields[0].kind, b.fields[1].kind), (FieldKind::Unknown, FieldKind::FixedSuffix));
         assert_eq!(u32_of(&b.fields[1]), 7);
         assert!(b.trailing_pad.is_empty() && b.undecoded_ranges.is_empty());
+    }
+
+    /// A payload in another block claims nothing here and adds no range there.
+    #[test]
+    fn undecoded_ranges_stay_inside_the_region() {
+        let (raw, _) = around(0, 4, |_| 5u32.to_le_bytes().to_vec());
+        let claim = |(start, end)| DecodedField { start, end, ..decode(&raw)[0].fields[0].clone() };
+        let ranges = |claimed: &[(usize, usize)]| {
+            compute_undecoded_ranges(187, 212, &claimed.iter().map(|&c| claim(c)).collect::<Vec<_>>())
+        };
+        assert_eq!(ranges(&[(187, 212), (223, 240)]), []);
+        assert_eq!(ranges(&[(187, 200), (223, 240)]), [(200, 212)]);
+        assert_eq!(ranges(&[(100, 190), (195, 230)]), [(190, 195)]);
     }
 
     /// Up to 16 stray bytes between the forward walk and the tail are the

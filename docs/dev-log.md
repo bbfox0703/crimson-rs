@@ -25,6 +25,44 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-24 — Skill buffs decode in 259 more base entries; seven smaller fixes
+
+Fixes bug 6, the last one, of the "Tests for the code CI never ran" entry below. One of its "low" items
+was not low: the skill buff-tail guess went wrong on real tables, not only on made-up ones.
+
+- **Skill buff tails:** the tail size of a buff type is found by trying sizes until the rest of the entry
+  parses. With two buffs of a type not seen yet, only a tail that swallowed the second buff fitted, and
+  that wrong size was then used for the whole table. Now a candidate size also applies to the later buffs
+  of that type in the entry, sizes are learned first from entries with one buff and no inline condition,
+  and a buff flag above 1 means a misread. No decoded entry has a flag above 0 any more.
+  - Entries kept raw, before → after: 2.07.03 base 308 → 49 of 2,164, `dlc_01` 135 → 50 of 1,706; 2.05.01
+    base 304 → 49 of 2,160. Decoded base buffs 3,041 → 4,537.
+  - Cross-check: outside three types, every type has one size in all tables of 2.04, 2.05.01, 2.06 and
+    2.07.03, base and DLC. Type 45 really varies (its tail can hold a string, `lamp`). Types 87 and 118
+    changed with 2.06 and are used once per table; 118 looks like it holds inlined conditions.
+  - The probe has a budget of 1,000,000 buffs per search, because a made-up 200 KB entry took 8 s without
+    it (0.1 s now). The 2.07.03 base table needs about 1,100.
+  - An entry that cannot be decoded and whose tail also passes the validator caps (a text over 2,000 bytes,
+    a list over 50) still fails the whole table, as before; more made-up entries can now get there. Live
+    data stays under half of each cap, which a test checks.
+  - **Not established:** the meaning of any tail, and the exact split for a type used by one entry only.
+  - The round trip was byte-identical before and is now. Only `buff_level_list` / `buff_raw_fallback` of
+    `parse_skillinfo_from_*` in Python change; the C ABI does not expose buffs.
+- **Skill format:** an old-format table whose first buff is null is probed on its next entry.
+- **Undecoded ranges** of a save block stay inside the block.
+- **Row ranges:** an offset past the file costs its own row only, not the row before it too
+  (`entry_ranges`, and the palette table, which had its own copy).
+- **`globalgameevent`:** a row is read up to the next one, so a short row has group 0 instead of bytes of
+  its neighbour. The other parsers that slice to the end of the file read only the row head.
+- **Dye palette:** a pre-2.06 palette of one color keeps its `ConditionInfoKey`.
+- **`crimson_paver_read_from_file`** returns `BODY_PARSE` for a stamp it cannot read, as the bytes variant
+  does; it returned `IO`. The doc of the bytes variant said trailing bytes are tolerated; they are not.
+- **`decrypt_pack_entry`** accepts the block numbered 2^32 - 1. The test compares it with OpenSSL's output.
+- **Tests:** 1,042 passed, 0 failed, 48 ignored, with the live 2.07.03 install and saves and without them.
+  The skill tests now fail when more than 5 % of the entries stay raw (it was 20 %).
+- **CrimsonAtomtic:** no signature changed. A caller of `crimson_paver_read_from_file` that treats `IO` as
+  "unknown stamp" should look for `BODY_PARSE`.
+
 ## 2026-12-24 — Save encoder: three odd bodies come back whole or are refused
 
 Fixes bug 5 of the "Tests for the code CI never ran" entry below. No known save has any of these shapes;
