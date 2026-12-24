@@ -35,8 +35,8 @@
 //!   were never captured by the decoder. Game-written saves decode with
 //!   zero undecoded bytes (enforced by `test_save_body_decode_all_blocks`),
 //!   so this matters only after format drift.
-//! - Non-inline locators (where the child payload sits outside the
-//!   wrapper's immediate `[wrapper_end..)` range) are NOT re-emitted;
+//! - Non-inline locators and list elements (where the child payload sits
+//!   outside the wrapper's immediate `[wrapper_end..)` range) are NOT re-emitted;
 //!   [`check_fully_decoded`] refuses them. No game-written save has one.
 
 use std::io;
@@ -56,7 +56,8 @@ use super::object::{
 ///   decode, and re-emitting them would write an empty child),
 /// - non-inline locator children (the encoder re-emits a child only right
 ///   after its wrapper; the decoder counts a payload found elsewhere as
-///   decoded, so it never shows up in `undecoded_ranges`).
+///   decoded, so it never shows up in `undecoded_ranges`), and list elements
+///   stored that way.
 ///
 /// Game-written saves decode with none of these, so this stops a re-encode
 /// only after format drift.
@@ -84,6 +85,9 @@ fn check_fully_decoded(block: &ObjectBlock) -> Result<(), String> {
                     if el.mask_bytes.is_empty() && el.fields.is_empty() {
                         return Err(format!("{}[{j}] is a placeholder (its payload did not decode)", f.name));
                     }
+                    if el.locator_wrapper.as_ref().is_some_and(|w| !w.inline_payload) {
+                        return Err(format!("{}[{j}] has its payload away from its wrapper", f.name));
+                    }
                     check_fully_decoded(el).map_err(|why| format!("{}[{j}].{why}", f.name))?;
                 }
             }
@@ -95,7 +99,7 @@ fn check_fully_decoded(block: &ObjectBlock) -> Result<(), String> {
 
 /// Does `block` (or a block nested in it) carry pad bytes that could hide an
 /// offset? Pad is written back verbatim and relocated only by the block's own
-/// shift, so an offset inside it goes stale when the block's length changes.
+/// shift, so an offset inside it goes stale when bytes move within the block.
 /// A wrapper prefix of one `0x01` byte, which every game-written locator
 /// with a prefix has, cannot hold an offset and does not count.
 fn carries_pad(block: &ObjectBlock) -> bool {
@@ -154,16 +158,40 @@ pub(crate) fn blocks_fully_decoded(blocks: &[ObjectBlock]) -> Result<(), String>
 /// For mutated saves where blocks have shifted, the recomputed
 /// `payload_offset` values point at the new wrapper-end locations.
 pub fn encode_top_level_block(block: &ObjectBlock, block_data_offset: u32) -> io::Result<Vec<u8>> {
+    encode_block_logged(block, block_data_offset).map(|(out, _)| out)
+}
+
+fn encode_block_logged(block: &ObjectBlock, block_data_offset: u32) -> io::Result<(Vec<u8>, EncodeLog)> {
     let mut out = Vec::with_capacity(block.data_size as usize);
-    // Byte ranges in `out` that were emitted verbatim as `trailing_pad`
-    // — the only regions that can carry an undecoded, stale wrapper
-    // `payload_offset`. Collected during the field walk so the relocation
-    // pass can be confined to them (see `relocate_trailing_pad_offsets`).
-    let mut pad_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut log = EncodeLog::default();
     write_block_header(&mut out, block);
-    write_block_fields(&mut out, block, block_data_offset, &mut pad_ranges)?;
-    relocate_trailing_pad_offsets(&mut out, block.data_offset, block_data_offset, &pad_ranges);
-    Ok(out)
+    write_block_fields(&mut out, block, block_data_offset, &mut log)?;
+    relocate_trailing_pad_offsets(&mut out, block.data_offset, block_data_offset, &log.pads);
+    Ok((out, log))
+}
+
+/// Where things landed in one encoded block.
+#[derive(Default)]
+struct EncodeLog {
+    /// Byte ranges emitted verbatim (`trailing_pad` and wrapper prefixes) —
+    /// the only regions that can carry an undecoded, stale wrapper
+    /// `payload_offset`, so the relocation pass is confined to them (see
+    /// [`relocate_trailing_pad_offsets`]).
+    pads: Vec<(usize, usize)>,
+    /// Where each field starts, nested ones included.
+    field_starts: Vec<usize>,
+}
+
+/// Does `block` lay out exactly as `original` does: every field and pad at the
+/// same place, and the same pad bytes? Only then does an offset hidden in the
+/// pad still say what it said.
+fn same_layout(block: &ObjectBlock, original: &ObjectBlock) -> io::Result<bool> {
+    let (a, log_a) = encode_block_logged(block, original.data_offset)?;
+    let (b, log_b) = encode_block_logged(original, original.data_offset)?;
+    Ok(a.len() == b.len()
+        && log_a.field_starts == log_b.field_starts
+        && log_a.pads == log_b.pads
+        && log_a.pads.iter().all(|&(s, e)| a[s..e] == b[s..e]))
 }
 
 /// Relocate self-referential wrapper `payload_offset`s that the field walk
@@ -219,31 +247,27 @@ fn relocate_trailing_pad_offsets(
 }
 
 /// Encode every block in `blocks` plus the surrounding body structure
-/// (prefix + schema bytes copied verbatim from `prefix_schema_bytes`,
-/// recomputed TOC header + entries, then the data section).
+/// (prefix + schema bytes copied verbatim from `raw`, recomputed TOC header
+/// + entries, then the data section).
 ///
-/// `prefix_schema_bytes` must be `raw[0..body.schema.schema_end]` from
-/// the original body — the encoder does not re-emit the schema (its
-/// layout is preserved verbatim across edits).
+/// `raw` must be the original body `body` was parsed from. The encoder does
+/// not re-emit the schema (its layout is preserved verbatim across edits),
+/// and compares a block that carries pad with the one `raw` holds.
 ///
 /// The TOC header's `stream_size` and every entry's `data_offset` are
 /// recomputed from the encoded block sizes. `class_index`, `sentinel1`,
 /// `sentinel2` are taken from the original [`Body::toc`].
 pub fn encode_body(
     body: &Body,
-    prefix_schema_bytes: &[u8],
+    raw: &[u8],
     blocks: &[ObjectBlock],
 ) -> io::Result<Vec<u8>> {
-    if prefix_schema_bytes.len() != body.schema.schema_end {
-        return Err(io::Error::new(
+    let prefix_schema_bytes = raw.get(..body.schema.schema_end).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "prefix_schema_bytes len {} != schema_end {}",
-                prefix_schema_bytes.len(),
-                body.schema.schema_end,
-            ),
-        ));
-    }
+            format!("raw len {} < schema_end {}", raw.len(), body.schema.schema_end),
+        )
+    })?;
     if blocks.len() != body.toc.entries.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -287,20 +311,29 @@ pub fn encode_body(
     // position. For unmodified blocks this is correct; for moved blocks
     // we'll patch in pass 2.
     let mut block_bytes: Vec<Vec<u8>> = Vec::with_capacity(blocks.len());
+    let mut originals: Option<Vec<ObjectBlock>> = None;
     for (i, block) in blocks.iter().enumerate() {
         let bytes = encode_top_level_block(block, block.data_offset)?;
         // A block that only moves keeps its pad in place relative to itself,
-        // and the relocation pass fixes the shift. One whose length changed
-        // has moved bytes inside it, which the pass cannot follow. Game-written
-        // saves carry no such pad, so this only refuses a block after drift.
-        if bytes.len() != block.data_size as usize && carries_pad(block) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "block {i} ({}) changed length and carries pad bytes that may hold an offset; refusing to re-encode it",
-                    block.class_name
-                ),
-            ));
+        // and the relocation pass fixes the shift. Bytes that moved within the
+        // block are what the pass cannot follow, and the length alone does not
+        // show them: two edits can cancel out. Game-written saves carry no
+        // such pad, so this only refuses a block after drift.
+        if carries_pad(block) {
+            let originals = originals.get_or_insert_with(|| body.decode_blocks(raw));
+            let unmoved = match originals.get(i) {
+                Some(original) if originals.len() == blocks.len() => same_layout(block, original)?,
+                _ => false,
+            };
+            if !unmoved {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "block {i} ({}) moved bytes inside it and carries pad bytes that may hold an offset; refusing to re-encode it",
+                        block.class_name
+                    ),
+                ));
+            }
         }
         block_bytes.push(bytes);
     }
@@ -371,7 +404,7 @@ fn write_block_fields(
     out: &mut Vec<u8>,
     block: &ObjectBlock,
     block_data_offset: u32,
-    pad_ranges: &mut Vec<(usize, usize)>,
+    log: &mut EncodeLog,
 ) -> io::Result<()> {
     // Fields go out in schema order. The legacy decoder's reverse-peeled
     // tail (`FixedSuffix`) is always the trailing run of present fields,
@@ -385,13 +418,13 @@ fn write_block_fields(
     let mut pad_written = false;
     for field in &block.fields {
         if field.kind == FieldKind::FixedSuffix && !pad_written {
-            write_trailing_pad(out, block, pad_ranges);
+            write_trailing_pad(out, block, log);
             pad_written = true;
         }
-        encode_field(out, field, block_data_offset, pad_ranges)?;
+        encode_field(out, field, block_data_offset, log)?;
     }
     if !pad_written {
-        write_trailing_pad(out, block, pad_ranges);
+        write_trailing_pad(out, block, log);
     }
     Ok(())
 }
@@ -399,11 +432,11 @@ fn write_block_fields(
 /// Trailing pad sits between the forward fields and the reverse-peeled
 /// tail. Record its range so the relocation pass can scan it (it may carry
 /// an undecoded wrapper offset) without touching decoded field content.
-fn write_trailing_pad(out: &mut Vec<u8>, block: &ObjectBlock, pad_ranges: &mut Vec<(usize, usize)>) {
+fn write_trailing_pad(out: &mut Vec<u8>, block: &ObjectBlock, log: &mut EncodeLog) {
     let pad_start = out.len();
     out.extend_from_slice(&block.trailing_pad);
     if !block.trailing_pad.is_empty() {
-        pad_ranges.push((pad_start, out.len()));
+        log.pads.push((pad_start, out.len()));
     }
 }
 
@@ -411,8 +444,9 @@ fn encode_field(
     out: &mut Vec<u8>,
     field: &DecodedField,
     block_data_offset: u32,
-    pad_ranges: &mut Vec<(usize, usize)>,
+    log: &mut EncodeLog,
 ) -> io::Result<()> {
+    log.field_starts.push(out.len());
     match field.kind {
         // An absent array / list writes its one-byte absence marker (see
         // `DecodedField::absent_marker`); every other absent field, and a
@@ -466,7 +500,7 @@ fn encode_field(
                 ),
             )),
         },
-        FieldKind::ObjectLocator => encode_locator_field(out, field, block_data_offset, pad_ranges),
+        FieldKind::ObjectLocator => encode_locator_field(out, field, block_data_offset, log),
         FieldKind::ObjectList => match &field.value {
             FieldValue::ObjectList {
                 header_bytes,
@@ -475,7 +509,7 @@ fn encode_field(
             } => {
                 out.extend_from_slice(header_bytes);
                 for element in elements {
-                    encode_list_element(out, element, block_data_offset, pad_ranges)?;
+                    encode_list_element(out, element, block_data_offset, log)?;
                 }
                 Ok(())
             }
@@ -491,7 +525,7 @@ fn encode_locator_field(
     out: &mut Vec<u8>,
     field: &DecodedField,
     block_data_offset: u32,
-    pad_ranges: &mut Vec<(usize, usize)>,
+    log: &mut EncodeLog,
 ) -> io::Result<()> {
     let FieldValue::Locator {
         child_type_index,
@@ -519,7 +553,7 @@ fn encode_locator_field(
     let prefix_start = out.len();
     out.extend_from_slice(wrapper_prefix);
     if !wrapper_prefix.is_empty() {
-        pad_ranges.push((prefix_start, out.len()));
+        log.pads.push((prefix_start, out.len()));
     }
     // We need the child mask + mbc to emit the wrapper. The decoder always
     // populates them on the child block (when child is Some). For empty
@@ -570,7 +604,7 @@ fn encode_locator_field(
     // field's decoded byte range, which a field built from scratch (the
     // element-template builder) doesn't have.
     if *inline_child {
-        encode_inline_payload(out, child_block, block_data_offset, pad_ranges)?;
+        encode_inline_payload(out, child_block, block_data_offset, log)?;
     }
     Ok(())
 }
@@ -579,7 +613,7 @@ fn encode_list_element(
     out: &mut Vec<u8>,
     element: &ObjectBlock,
     block_data_offset: u32,
-    pad_ranges: &mut Vec<(usize, usize)>,
+    log: &mut EncodeLog,
 ) -> io::Result<()> {
     let wrapper = element.locator_wrapper.as_ref().ok_or_else(|| {
         io::Error::new(
@@ -591,7 +625,7 @@ fn encode_list_element(
         )
     })?;
     encode_list_element_wrapper(out, element, wrapper, block_data_offset);
-    encode_inline_payload(out, element, block_data_offset, pad_ranges)
+    encode_inline_payload(out, element, block_data_offset, log)
 }
 
 fn encode_list_element_wrapper(
@@ -626,18 +660,18 @@ fn encode_inline_payload(
     out: &mut Vec<u8>,
     child: &ObjectBlock,
     block_data_offset: u32,
-    pad_ranges: &mut Vec<(usize, usize)>,
+    log: &mut EncodeLog,
 ) -> io::Result<()> {
     let payload_start = out.len();
     write_u32(out, child.reserved_u32);
-    write_inline_payload_fields(out, child, block_data_offset, pad_ranges)?;
+    write_inline_payload_fields(out, child, block_data_offset, log)?;
     // The inline-payload pad is the un-capped region that carries the
     // `_reviveQuestList` hidden object_list's wrapper offset — record it so
     // the relocation pass can fix that offset (and only it) on a block move.
     let pad_start = out.len();
     out.extend_from_slice(&child.trailing_pad);
     if !child.trailing_pad.is_empty() {
-        pad_ranges.push((pad_start, out.len()));
+        log.pads.push((pad_start, out.len()));
     }
     let trailing_size = (out.len() - payload_start) as u32;
     write_u32(out, trailing_size);
@@ -648,13 +682,13 @@ fn write_inline_payload_fields(
     out: &mut Vec<u8>,
     child: &ObjectBlock,
     block_data_offset: u32,
-    pad_ranges: &mut Vec<(usize, usize)>,
+    log: &mut EncodeLog,
 ) -> io::Result<()> {
     // Inline payload field walk is FORWARD-ONLY (no reverse pass) — see
     // decoder::decode_inline_object_payload. So no FixedSuffix handling,
     // no trailing_pad split; just walk fields in order.
     for field in &child.fields {
-        encode_field(out, field, block_data_offset, pad_ranges)?;
+        encode_field(out, field, block_data_offset, log)?;
     }
     Ok(())
 }
@@ -1082,12 +1116,79 @@ mod synthetic_tests {
         grow(&mut blocks[1]);
         let err = parsed.write(&raw, &blocks).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("block 1 (PadSaveData) changed length and carries pad"), "{err}");
+        assert!(err.to_string().contains("block 1 (PadSaveData) moved bytes inside it and carries pad"), "{err}");
 
         let raw = padded(0, &[]);
         let (parsed, mut blocks) = decoded(&raw);
         grow(&mut blocks[1]);
         assert_eq!(parsed.write(&raw, &blocks).unwrap().len(), raw.len() + 4);
+    }
+
+    /// Two edits that cancel out keep the block's length but move the pad
+    /// between them, or swap it for a copy from elsewhere: refused as well.
+    /// Edits that move nothing go through.
+    #[test]
+    fn edits_that_move_pad_within_a_block_are_refused() {
+        let schema: &[TypeSpec] = &[
+            ("RootSaveData", &[("_a", "char", 1, 1), ("_items", "PadSaveData", 6, 0), ("_b", "char", 1, 1)]),
+            ("PadSaveData", &[("_arr", "uint32_t", 3, 4)]),
+        ];
+        let text = |n: usize| Val::Inline(n as u32, vec![b'x'; n]);
+        let element = || obj("PadSaveData", vec![("_arr", u32s(&[5]))]);
+        let raw = body(
+            schema,
+            &[obj("RootSaveData", vec![("_a", text(5)), ("_items", Val::List(vec![element(), element()])), ("_b", text(1))])],
+        );
+        // Each element's payload gains one pad byte ahead of its size, a
+        // different one per element.
+        let (_, clean) = decoded(&raw);
+        let mut padded = clean.clone();
+        let elements = |blocks: &mut Vec<ObjectBlock>| match &mut blocks[0].fields[1].value {
+            FieldValue::ObjectList { elements, .. } => std::mem::take(elements),
+            other => panic!("{other:?}"),
+        };
+        let put = |blocks: &mut Vec<ObjectBlock>, new: Vec<ObjectBlock>| match &mut blocks[0].fields[1].value {
+            FieldValue::ObjectList { elements, .. } => *elements = new,
+            other => panic!("{other:?}"),
+        };
+        let mut list = elements(&mut padded);
+        list[0].trailing_pad = vec![0xEE];
+        list[1].trailing_pad = vec![0xDD];
+        put(&mut padded, list);
+        let start = padded[0].data_offset;
+        let block = encode_top_level_block(&padded[0], start).unwrap();
+        let mut raw = raw[..start as usize].to_vec();
+        raw.extend(&block);
+        let toc = schema_bytes(schema).len();
+        let end = raw.len() as u32;
+        raw[toc + 8..toc + 12].copy_from_slice(&end.to_le_bytes());
+        raw[toc + 28..toc + 32].copy_from_slice(&(block.len() as u32).to_le_bytes());
+        let (parsed, clean) = decoded(&raw);
+        assert_eq!(parsed.write(&raw, &clean).unwrap(), raw);
+
+        let set_text = |blocks: &mut Vec<ObjectBlock>, field: usize, value: &[u8]| {
+            let FieldValue::InlineBytes { count, bytes } = &mut blocks[0].fields[field].value else { panic!() };
+            *count = value.len() as u32;
+            *bytes = value.to_vec();
+        };
+        let mut blocks = clean.clone();
+        set_text(&mut blocks, 0, b"yyyyy");
+        assert_eq!(parsed.write(&raw, &blocks).unwrap().len(), raw.len(), "same size, nothing moves");
+
+        set_text(&mut blocks, 0, b"y");
+        set_text(&mut blocks, 2, b"yyyyy");
+        let err = parsed.write(&raw, &blocks).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("block 0 (RootSaveData) moved bytes inside it and carries pad"), "{err}");
+
+        // The first element replaced by a copy of the second: same layout,
+        // but the copy's pad describes another position.
+        let mut blocks = clean.clone();
+        let mut list = elements(&mut blocks);
+        list[0] = list[1].clone();
+        put(&mut blocks, list);
+        let err = parsed.write(&raw, &blocks).unwrap_err().to_string();
+        assert!(err.contains("carries pad"), "{err}");
     }
 
     /// Pad counts wherever it is nested: in a locator child, in a list
@@ -1143,8 +1244,6 @@ mod synthetic_tests {
         let err = parsed.write(&raw[..schema_end - 1], &blocks).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains(&format!("schema_end {schema_end}")), "{err}");
-        let err = encode_body(&parsed, &raw[..schema_end + 1], &blocks).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let err = parsed.write(&raw, &blocks[..1]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("blocks len 1 != toc entry count 2"), "{err}");

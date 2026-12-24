@@ -207,6 +207,9 @@ pub struct ObjectLocatorWrapper {
     pub sentinel1: u32,
     pub sentinel2: u32,
     pub payload_offset: u32,
+    /// Whether the payload follows the wrapper. The encoder writes no other
+    /// layout, and refuses a list element stored away from its wrapper.
+    pub inline_payload: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +280,9 @@ pub struct ObjectBlock {
     /// Block size from the TOC entry (may differ from end - start when a
     /// list element shares the same block).
     pub data_size: u32,
+    /// The mask's length as stored. When a top-level block states an
+    /// implausible one, the schema sizes `mask_bytes` instead and this keeps
+    /// the stated value for the encoder.
     pub mask_byte_count: u16,
     pub mask_bytes: Vec<u8>,
     /// For top-level blocks: the `u32` immediately after the mask. For

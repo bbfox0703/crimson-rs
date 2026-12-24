@@ -102,8 +102,9 @@ impl Body {
 
     /// Re-emit the body as bytes, recomputing the TOC offsets from the
     /// supplied `blocks`. `raw` must be the original body the schema was
-    /// parsed from — only the prefix + schema region (`raw[0..schema_end]`)
-    /// is reused verbatim; the TOC header + entries + data section are
+    /// parsed from: its prefix + schema region (`raw[0..schema_end]`) is
+    /// reused verbatim, and a block that carries undecoded pad is compared
+    /// with the one it holds. The TOC header + entries + data section are
     /// recomputed from scratch.
     ///
     /// For unmodified blocks (round-trip), the output equals `raw`
@@ -111,17 +112,7 @@ impl Body {
     /// the data section grows / shrinks accordingly and TOC offsets +
     /// `stream_size` reflect the new layout.
     pub fn write(&self, raw: &[u8], blocks: &[ObjectBlock]) -> io::Result<Vec<u8>> {
-        if raw.len() < self.schema.schema_end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "raw len {} < schema_end {}",
-                    raw.len(),
-                    self.schema.schema_end
-                ),
-            ));
-        }
-        encoder::encode_body(self, &raw[..self.schema.schema_end], blocks)
+        encoder::encode_body(self, raw, blocks)
     }
 }
 

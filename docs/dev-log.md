@@ -25,6 +25,27 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-24 — Save encoder: three odd bodies come back whole or are refused
+
+Fixes bug 5 of the "Tests for the code CI never ran" entry below. No known save has any of these shapes;
+each was reproduced by a failing test on a hand-built body first.
+
+- **List element stored away from its wrapper:** it was written again inline, so its payload ended up in
+  the body twice. It is refused now, as a locator child stored that way already was.
+  `ObjectLocatorWrapper::inline_payload` records which one it is. A transplant of such an element into
+  another save is refused too, although a copy there would lose nothing.
+- **Offset hidden in pad:** a block that carries undecoded pad was refused only when its length changed, so
+  two edits that cancel out moved the pad with a stale offset in it. The encoder now compares the block
+  with the original one: every field and pad in the same place, and the same pad bytes. An edit that moves
+  nothing still goes through, and a block without pad skips the comparison.
+- **Mask byte count outside 1..=16:** the decoder still sizes the mask from the schema, but keeps the stated
+  count, and the encoder writes it back. `mask_byte_count` in the Python dict is the stated value.
+- **`encode_body`** (Rust only) takes the whole original body instead of its prefix and schema bytes.
+- **Reviewed** by two independent readers of the encoder and of its callers: no wrong output found.
+- **Tests:** 1,036 passed, 0 failed, 48 ignored, with the live 2.07.03 install and saves and without them.
+- **CrimsonAtomtic:** nothing to do beyond the refresh an entry below asks for; codes and signatures are
+  unchanged.
+
 ## 2026-12-24 — PackGroupBuilder writes only archives that read back
 
 Fixes bug 4 of the "Tests for the code CI never ran" entry below, and the `crimson_skillinfo_load_*` gap
