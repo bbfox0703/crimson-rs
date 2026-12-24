@@ -25,6 +25,29 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-24 — Transplant refuses an element whose class the two saves define differently
+
+Fixes bug 2 of the "Tests for the code CI never ran" entry below. `crimson_save_transplant_list_element`
+documents that both saves must define the element's classes alike and that a difference returns
+`MUTATION_INVALID`, but only the re-decode after the insert stood behind that, and bytes laid out for one
+definition often still decode under another. The call now compares the definitions first.
+
+- **What is compared:** every class the element carries (its own, nested list elements, inline children):
+  field name, type, kind, size and order. Classes around the list, or of parts the element does not have,
+  do not count. The target is untouched on refusal, also inside a deferred batch, where the refusal used
+  to come from the commit and undid the whole batch.
+- **It happens with real saves:** across the private fixtures and this PC's live saves, 29 of 120 classes
+  have more than one definition, `ItemSaveData`, `MercenarySaveData` and `InventorySaveData` among them.
+  Moving a `_mercenaryDataList` element from a save whose schema has 108 classes to one with 105 returned
+  OK before and is refused now; the other direction and `_inventorylist` were refused already. Between
+  saves of one shape both lists still transplant.
+- **Stricter than before:** an element whose class only gained or lost a field its bytes do not show could
+  be accepted and is refused now. `crimson_save_list_insert_element_template` carries elements across
+  patches.
+- **Tests:** 1,027 passed, 0 failed, 48 ignored, with the live 2.07.03 install and without it.
+- **CrimsonAtomtic:** refresh the vendored copy. The signature and codes are unchanged, but a transplant
+  between saves of different patches can now return `MUTATION_INVALID` (-19) where it returned OK.
+
 ## 2026-12-24 — Inserting into an emptied object list writes its count where the game does
 
 Fixes bug 1 of the entry below. A list with no elements has an all-zero header, which the decoder

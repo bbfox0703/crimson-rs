@@ -1393,6 +1393,62 @@ fn transplant_renumbers_the_classes_of_the_whole_element() {
     assert_eq!((version(&dst), version(&src)), (1, 0));
 }
 
+/// The element's bytes are laid out by the source's field definitions, so a
+/// class the target declares differently is refused, at any depth, even where
+/// the bytes would still decode.
+#[test]
+fn transplant_refuses_a_class_the_two_saves_define_differently() {
+    let bag = to_container(0);
+    let src = load(SCHEMA, &blocks());
+    let redefined = |class: &str, fields: &'static [FieldSpec]| -> Vec<TypeSpec> {
+        OTHER_ORDER.iter().map(|&(n, f)| (n, if n == class { fields } else { f })).collect()
+    };
+    let try_into = |schema: &[TypeSpec], el: u32| {
+        let m = small_save(vec![]);
+        let dst = load(schema, &m);
+        let list = field_index(schema, "InventoryElementSaveData", "_itemList") as u32;
+        let rc = transplant((&dst, 0, &bag, list), 0, (&src, INV_BLOCK, &bag, item_list()), el);
+        if rc == error::OK {
+            assert_eq!(version(&dst), 1);
+        } else {
+            assert_eq!(version(&dst), 0);
+            assert_body(&dst, &body(schema, &m));
+        }
+        rc
+    };
+
+    // `ItemSaveData` with one field narrower, retyped, renamed, moved, added.
+    fn item_with(edit: impl Fn(&mut Vec<FieldSpec>)) -> &'static [FieldSpec] {
+        let mut f = ITEM.to_vec();
+        edit(&mut f);
+        f.leak()
+    }
+    let edits = [
+        ("narrower", item_with(|f| f[3] = ("_stackCount", "uint32_t", 0, 4))),
+        ("retyped", item_with(|f| f[1] = ("_itemKey", "float", 0, 4))),
+        ("renamed", item_with(|f| f[1].0 = "_otherKey")),
+        ("moved", item_with(|f| f.swap(5, 6))),
+        ("added", item_with(|f| f.push(("_new", "uint8_t", 0, 1)))),
+        ("removed", item_with(|f| f.truncate(8))),
+    ];
+    for (what, fields) in edits {
+        assert_eq!(try_into(&redefined("ItemSaveData", fields), 0), error::MUTATION_INVALID, "{what}");
+    }
+
+    // The class of a nested list's elements and of an inline child count only
+    // for an element that carries them.
+    const NARROW_SOCKET: &[FieldSpec] = &[("_index", "uint8_t", 0, 1), ("_gems", "uint16_t", 3, 2)];
+    const NARROW_CHARGE: &[FieldSpec] = &[("_owner", "CharacterKey", 0, 4), ("_charges", "uint16_t", 0, 2)];
+    for schema in [redefined("SocketSaveData", NARROW_SOCKET), redefined("ChargeSaveData", NARROW_CHARGE)] {
+        assert_eq!(try_into(&schema, 2), error::MUTATION_INVALID);
+        assert_eq!(try_into(&schema, 0), error::OK);
+    }
+    // A class around the list is not part of the element.
+    const WIDER_CONTAINER: &[FieldSpec] =
+        &[("_new", "uint8_t", 0, 1), ("_inventoryKey", "InventoryKey", 0, 2), ("_itemList", "ItemSaveData", 6, 0)];
+    assert_eq!(try_into(&redefined("InventoryElementSaveData", WIDER_CONTAINER), 2), error::OK);
+}
+
 #[test]
 fn transplant_works_within_one_save() {
     let mut m = blocks();
@@ -1432,10 +1488,10 @@ fn transplant_refusals_leave_the_target_alone() {
     let dst = load(&schema, &m);
     assert_eq!(transplant((&dst, 0, &bag, item_list()), 0, from, 0), error::MUTATION_INVALID);
     assert_eq!(version(&dst), 0);
-    // In a deferred batch the commit is what refuses it, and rolls back.
+    // A deferred batch refuses it at the call, and the batch stays usable.
     assert_eq!(begin(&dst), error::OK);
-    assert_eq!(transplant((&dst, 0, &bag, item_list()), 0, from, 0), error::OK);
-    assert_eq!(end(&dst), error::MUTATION_INVALID);
+    assert_eq!(transplant((&dst, 0, &bag, item_list()), 0, from, 0), error::MUTATION_INVALID);
+    assert_eq!(end(&dst), error::OK);
     assert_body(&dst, &body(&schema, &m));
 
     // Another class into a list, and fields that are no lists.
