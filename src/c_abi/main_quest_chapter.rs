@@ -1329,4 +1329,35 @@ mod tests {
             drift.join("\n")
         );
     }
+
+    /// A title that is not UTF-8 is a bad argument, not an unknown title, and a
+    /// buffer may be null only with length 0.
+    #[test]
+    fn title_lookups_refuse_bad_arguments() {
+        let title = c"Trials of Kindness";
+        let mut req = 9usize;
+        for f in [
+            crimson_main_quest_chapter_for_arc,
+            crimson_main_quest_chapter_for_mission,
+            crimson_main_quest_arc_for_mission,
+        ] {
+            assert_eq!(unsafe { f(c"\xFF".as_ptr(), ptr::null_mut(), 0, &mut req) }, error::INVALID_PATH);
+            assert_eq!(req, 0);
+            assert_eq!(unsafe { f(title.as_ptr(), ptr::null_mut(), 4, &mut req) }, error::NULL_ARG);
+        }
+    }
+
+    /// `get_entry` takes a null buffer with length 0 alone, for each of its
+    /// three strings.
+    #[test]
+    fn get_entry_refuses_a_length_without_a_buffer() {
+        let null = ptr::null_mut::<u8>();
+        let (mut a, mut b, mut c) = (0usize, 0usize, 0usize);
+        for lens in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+            let rc = unsafe {
+                crimson_main_quest_table_get_entry(0, null, lens[0], &mut a, null, lens[1], &mut b, null, lens[2], &mut c)
+            };
+            assert_eq!(rc, error::NULL_ARG, "{lens:?}");
+        }
+    }
 }

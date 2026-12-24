@@ -433,4 +433,82 @@ mod tests {
         let b = read_body_row(&row, 4).unwrap();
         assert_eq!((b.key, b.index, b.rest), (2200, 7, &[0xAA, 0xBB][..]));
     }
+
+    /// `header_row_names` lists keys and names in header order, and refuses a
+    /// table whose keys do not fit the `u32` it returns.
+    #[test]
+    fn header_row_names_need_keys_of_four_bytes_or_less() {
+        use crate::test_synthetic::{row, table_206};
+        let rows = [row(900, "Beta", [1]), row(7, "Alpha", [2, 3])];
+        for key_width in [2, 4] {
+            let (body, header) = table_206(&rows, 2, key_width);
+            let names = header_row_names(&body, &header).unwrap();
+            assert_eq!(names, [(900, "Beta".to_string()), (7, "Alpha".to_string())]);
+        }
+        let (body, header) = table_206(&rows, 2, 8);
+        assert!(header_row_names(&body, &header).is_none());
+        assert!(header_row_names(&body[1..], &header).is_none());
+    }
+
+    /// Rows come back through the legacy layout even when the old header lists
+    /// them out of body order: each runs to the next larger offset.
+    #[test]
+    fn from_legacy_layout_follows_the_header_order() {
+        use crate::test_synthetic::lp;
+        let body = [lp("A"), vec![0x10, 0, 1], lp("BC"), vec![0x20, 0, 2, 3]].concat();
+        let header = [2, 0, 0x20, 0, 8, 0, 0, 0, 0x10, 0, 0, 0, 0, 0];
+        let (new_body, new_header) = from_legacy_layout(&body, &header, 2, 2, &[5, 6]).unwrap();
+        assert_eq!(new_body, [0x20, 0, 5, 0, 0, 0, 2, 3, 0x10, 0, 6, 0, 0, 0, 1]);
+        let rows = parse_named_header(&new_header, 2, 2).unwrap();
+        assert_eq!(rows[0], HeaderRow { key: 0x20, name: "BC", offset: 0, size: 8 });
+        assert_eq!(rows[1], HeaderRow { key: 0x10, name: "A", offset: 8, size: 7 });
+    }
+
+    /// The old header must match the widths and the index list, and its rows
+    /// the body.
+    #[test]
+    fn from_legacy_layout_refuses_what_does_not_match() {
+        use crate::test_synthetic::lp;
+        let body = [lp("A"), vec![0x10, 0, 1]].concat();
+        let header = [1, 0, 0x10, 0, 0, 0, 0, 0];
+        assert!(from_legacy_layout(&body, &header, 2, 2, &[0]).is_some());
+        assert!(from_legacy_layout(&body, &header, 2, 2, &[0, 1]).is_none(), "one index too many");
+        assert!(from_legacy_layout(&body, &header[..7], 2, 2, &[0]).is_none(), "header cut");
+        assert!(from_legacy_layout(&body, &header, 2, 4, &[0]).is_none(), "another key width");
+        assert!(from_legacy_layout(&body[..6], &header, 2, 2, &[0]).is_none(), "row without its key");
+        assert!(from_legacy_layout(&[1, 0, 0, 0, 0xFF, 0x10, 0], &header, 2, 2, &[0]).is_none(), "name not UTF-8");
+        let past = [1, 0, 0x10, 0, 99, 0, 0, 0];
+        assert!(from_legacy_layout(&body, &past, 2, 2, &[0]).is_none(), "offset past the body");
+    }
+
+    /// `legacy_pair` rebuilds a 2.06 pair; the keys wider than 8 bytes keep all
+    /// their bytes.
+    #[test]
+    fn legacy_pair_rebuilds_a_206_table() {
+        use crate::test_synthetic::{row, table_206, table_legacy};
+        let rows = [row(0x31, "One", [1]), row(0x32, "", []), row(0x33, "Three", [2, 3])];
+        for key_width in [2, 4, 12] {
+            let (body, header) = table_206(&rows, 2, key_width);
+            let (b, h) = legacy_pair(&body, &header);
+            assert_eq!((b.into_owned(), h.into_owned()), table_legacy(&rows, 2, key_width), "{key_width}-byte keys");
+        }
+        // A row that ends inside its index has no place in either layout.
+        let short = header(2, 2, &[(0x10, "A", 0, 4)]);
+        assert!(to_legacy_layout(&[0x10, 0, 0, 0], &short).is_none());
+        assert!(row_indices(&[0x10, 0, 0, 0], &short).is_none());
+    }
+
+    /// Sizes that add up to the body are not enough: a row that starts inside
+    /// the one before it, or behind a gap, does not tile it.
+    #[test]
+    fn overlapping_or_gapped_rows_are_not_packed() {
+        let packed = |offsets: [u32; 2]| {
+            let rows = offsets.map(|offset| HeaderRow { key: 1, name: "", offset, size: 4 });
+            rows_are_packed(&rows, 8)
+        };
+        assert!(packed([0, 4]));
+        assert!(!packed([0, 3]));
+        assert!(!packed([0, 5]));
+        assert!(!packed([4, 0]));
+    }
 }

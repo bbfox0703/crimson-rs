@@ -122,3 +122,63 @@ impl BinaryWrite for SaveHeader {
         w.write_all(&self.raw)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header whose every byte after the magic is distinct from its
+    /// neighbours, so a field read from the wrong place shows.
+    fn numbered() -> [u8; HEADER_SIZE] {
+        let mut raw: [u8; HEADER_SIZE] = std::array::from_fn(|i| i as u8);
+        raw[..4].copy_from_slice(MAGIC);
+        raw
+    }
+
+    #[test]
+    fn fields_read_from_their_documented_offsets() {
+        let h = SaveHeader::from_bytes(numbered()).unwrap();
+        assert_eq!((h.version(), h.flags()), (0x0504, 0x0706));
+        assert_eq!((h.uncompressed_size(), h.payload_size()), (0x1514_1312, 0x1918_1716));
+        assert_eq!(h.nonce(), std::array::from_fn(|i| 0x1A + i as u8));
+        assert_eq!(h.hmac(), std::array::from_fn(|i| 0x2A + i as u8));
+    }
+
+    /// The setters touch their own bytes only; the unknown regions stay.
+    #[test]
+    fn setters_leave_the_unknown_regions_alone() {
+        let mut h = SaveHeader::from_bytes(numbered()).unwrap();
+        h.set_uncompressed_size(0xA1A2_A3A4);
+        h.set_payload_size(0xB1B2_B3B4);
+        h.set_nonce([0xCC; NONCE_LEN]);
+        h.set_hmac([0xDD; HMAC_LEN]);
+        let mut expected = numbered();
+        expected[0x12..0x16].copy_from_slice(&[0xA4, 0xA3, 0xA2, 0xA1]);
+        expected[0x16..0x1A].copy_from_slice(&[0xB4, 0xB3, 0xB2, 0xB1]);
+        expected[0x1A..0x2A].fill(0xCC);
+        expected[0x2A..0x4A].fill(0xDD);
+        assert_eq!(h.as_bytes(), &expected);
+    }
+
+    #[test]
+    fn read_advances_past_the_header_and_write_restores_it() {
+        let data = [&[9, 9][..], &numbered(), &[8]].concat();
+        let mut offset = 2;
+        let h = SaveHeader::read_from(&data, &mut offset).unwrap();
+        assert_eq!(offset, 2 + HEADER_SIZE);
+        let mut out = Vec::new();
+        h.write_to(&mut out).unwrap();
+        assert_eq!(out, numbered());
+
+        let mut offset = 4;
+        let err = SaveHeader::read_from(&data, &mut offset).unwrap_err();
+        assert_eq!((err.kind(), offset), (io::ErrorKind::UnexpectedEof, 4));
+    }
+
+    #[test]
+    fn wrong_magic_is_refused() {
+        let mut raw = numbered();
+        raw[3] = b'X';
+        assert_eq!(SaveHeader::from_bytes(raw).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+}

@@ -183,3 +183,121 @@ impl Save {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_synthetic::save_file;
+
+    /// Long enough that LZ4 finds matches, so a wrong size is not hidden by
+    /// an all-literal block.
+    fn sample_body() -> Vec<u8> {
+        (0..600u32).map(|i| (i / 7) as u8).collect()
+    }
+
+    /// The parsed error and its message for `file` after `edit`.
+    fn error_of(edit: impl FnOnce(&mut Vec<u8>)) -> (SaveError, String) {
+        let mut file = save_file(&sample_body());
+        edit(&mut file);
+        let e = Save::parse(&file).unwrap_err();
+        let text = e.to_string();
+        (e, text)
+    }
+
+    #[test]
+    fn structural_errors_name_what_is_wrong() {
+        let (e, text) = error_of(|f| f.truncate(127));
+        assert!(matches!(e, SaveError::TooSmall { len: 127, need: 128 }), "{e:?}");
+        assert_eq!(text, "file too small: 127 bytes, need at least 128");
+
+        let (e, text) = error_of(|f| f[..4].copy_from_slice(b"SAVX"));
+        assert!(matches!(e, SaveError::BadMagic([b'S', b'A', b'V', b'X'])), "{e:?}");
+        assert!(text.starts_with("bad magic"), "{text}");
+
+        let (e, text) = error_of(|f| f[4] = 3);
+        assert!(matches!(e, SaveError::UnsupportedVersion(3)), "{e:?}");
+        assert_eq!(text, "unsupported save version: 3");
+
+        let len = save_file(&sample_body()).len();
+        let (e, text) = error_of(|f| f.truncate(len - 1));
+        assert!(
+            matches!(e, SaveError::PayloadOutOfRange { offset: 128, size, file_len }
+                if size as usize == len - 128 && file_len == len - 1),
+            "{e:?}"
+        );
+        assert_eq!(text, format!("payload [128..{len}] exceeds file size {}", len - 1));
+    }
+
+    /// The header's uncompressed size is checked against what the payload can
+    /// expand to before anything is allocated, and against what it did expand
+    /// to afterwards.
+    #[test]
+    fn wrong_uncompressed_size_is_refused() {
+        let set = |v: u32| move |f: &mut Vec<u8>| f[0x12..0x16].copy_from_slice(&v.to_le_bytes());
+        let (e, _) = error_of(set(u32::MAX));
+        assert!(matches!(e, SaveError::DecompressSizeMismatch { expected: u32::MAX, actual: 0 }), "{e:?}");
+
+        let (e, text) = error_of(set(601));
+        assert!(matches!(e, SaveError::DecompressSizeMismatch { expected: 601, actual: 600 }), "{e:?}");
+        assert_eq!(text, "lz4 decompressed 600 bytes, header claims 601");
+
+        let (e, text) = error_of(set(599));
+        assert!(matches!(e, SaveError::Lz4(_)), "{e:?}");
+        assert!(text.starts_with("lz4 decompress error"), "{text}");
+    }
+
+    /// A nonce whose block counter overflows inside the payload surfaces as
+    /// the io error, on read and on write.
+    #[test]
+    fn counter_overflow_is_an_io_error() {
+        let (e, text) = error_of(|f| f[0x1A..0x1E].fill(0xFF));
+        assert!(matches!(e, SaveError::Io(_)), "{e:?}");
+        assert!(text.starts_with("io error: ") && text.contains("block counter"), "{text}");
+
+        let save = Save::parse(&save_file(&sample_body())).unwrap();
+        assert!(matches!(save.write_with_nonce([0xFF; 16]), Err(SaveError::Io(_))));
+    }
+
+    /// Damage the decompressor does not notice still yields the body, with
+    /// the HMAC reported as bad.
+    #[test]
+    fn hmac_mismatch_still_returns_the_body() {
+        let mut file = save_file(&sample_body());
+        file[0x2A] ^= 1;
+        let save = Save::parse(&file).unwrap();
+        assert!(!save.hmac_ok);
+        assert_eq!(save.body, sample_body());
+        // Writing it again seals it with a good one.
+        let resealed = Save::parse(&save.write_with_nonce(save.header.nonce()).unwrap()).unwrap();
+        assert!(resealed.hmac_ok);
+    }
+
+    /// Writing replaces the sizes, nonce and HMAC and keeps every other header
+    /// byte; both known versions read back under their own key.
+    #[test]
+    fn write_keeps_the_unknown_header_bytes() {
+        for version in [1u16, 2] {
+            let mut raw = [0x3Cu8; HEADER_SIZE];
+            raw[..4].copy_from_slice(b"SAVE");
+            raw[4..6].copy_from_slice(&version.to_le_bytes());
+            let save =
+                Save { header: SaveHeader::from_bytes(raw).unwrap(), body: sample_body(), hmac_ok: true };
+            let file = save.write_with_nonce([5; 16]).unwrap();
+            assert_eq!((&file[..0x12], &file[0x4A..0x80]), (&raw[..0x12], &raw[0x4A..0x80]));
+            let back = Save::parse(&file).unwrap();
+            assert!(back.hmac_ok);
+            assert_eq!(back.body, sample_body());
+            assert_eq!((back.header.nonce(), back.header.uncompressed_size()), ([5; 16], 600));
+            assert_eq!(back.header.payload_size() as usize, file.len() - HEADER_SIZE);
+
+            // The other version's key does not open it.
+            let mut other = file.clone();
+            other[4..6].copy_from_slice(&(3 - version).to_le_bytes());
+            assert!(Save::parse(&other).map_or(true, |s| !s.hmac_ok));
+        }
+        let mut raw = [0u8; HEADER_SIZE];
+        raw[..4].copy_from_slice(b"SAVE");
+        let save = Save { header: SaveHeader::from_bytes(raw).unwrap(), body: vec![], hmac_ok: true };
+        assert!(matches!(save.write_with_nonce([0; 16]), Err(SaveError::UnsupportedVersion(0))));
+    }
+}

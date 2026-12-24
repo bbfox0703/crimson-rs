@@ -596,3 +596,216 @@ mod tests {
         }
     }
 }
+
+/// Hand-written `partprefabdyeslotinfo` rows, laid out as the module docs
+/// describe them. The C ABI tests build their tables from the same helpers.
+#[cfg(test)]
+pub(crate) mod test_rows {
+    use crate::test_synthetic::lp;
+
+    fn mask(dyeable: &[usize]) -> [u8; 12] {
+        let mut m = [0u8; 12];
+        for &n in dyeable {
+            m[n] = 1;
+        }
+        m
+    }
+
+    /// Three material names, the mask of `dyeable`, the flag byte.
+    pub(crate) fn layer(materials: [&str; 3], dyeable: &[usize], flag: u8) -> Vec<u8> {
+        let mut b: Vec<u8> = materials.iter().flat_map(|m| lp(m)).collect();
+        b.extend(mask(dyeable));
+        b.push(flag);
+        b
+    }
+
+    /// One slot; `dyeable` lists the dye slot numbers whose mask byte is 1.
+    pub(crate) fn slot(
+        mat_indices: [u8; 3],
+        materials: [&str; 3],
+        dyeable: &[usize],
+        layers: &[Vec<u8>],
+        tail: &str,
+    ) -> Vec<u8> {
+        let mut b = mat_indices.to_vec();
+        b.extend(materials.iter().flat_map(|m| lp(m)));
+        b.extend(mask(dyeable));
+        b.push(0xFF);
+        b.extend((layers.len() as u32).to_le_bytes());
+        b.extend(layers.concat());
+        b.extend(lp(tail));
+        b
+    }
+
+    /// A row after its key: pad, slot count, prefab name, slots.
+    pub(crate) fn rest(prefab_name: &str, slots: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0];
+        b.extend((slots.len() as u32).to_le_bytes());
+        b.extend(lp(prefab_name));
+        b.extend(slots.concat());
+        b
+    }
+}
+
+#[cfg(test)]
+mod synthetic_tests {
+    use super::test_rows::{layer, rest, slot};
+    use super::*;
+    use crate::test_synthetic::{lp, row, table_206, table_legacy};
+
+    fn cloak() -> Vec<u8> {
+        rest(
+            "cd_test_cloak",
+            &[
+                slot(
+                    [0, 1, 0xFF],
+                    ["cloth", "", ""],
+                    &[0],
+                    &[layer(["leather", "", "metal"], &[1, 11], 7)],
+                    "cd_test_cloak_belt",
+                ),
+                slot([1, 4, 4], ["wool", "metal", "metal"], &[4], &[], "character/test/cloak.pac"),
+            ],
+        )
+    }
+
+    fn plain(name: &str) -> Vec<u8> {
+        rest(name, &[slot([0, 0xFF, 0xFF], ["", "", ""], &[0], &[], "a.pac")])
+    }
+
+    /// The keys that survive when `bad` sits between two good rows.
+    fn keys_around(bad: Vec<u8>) -> Vec<u32> {
+        let rows = [row(1, "", plain("first")), row(2, "", bad), row(3, "", plain("last"))];
+        let (body, header) = table_206(&rows, 2, 4);
+        parse_part_prefab_dye_slot_info_lossy(&body, &header).iter().map(|e| e.key).collect()
+    }
+
+    #[test]
+    fn both_table_layouts_read_every_field() {
+        let rows = [row(0xc000_0001, "RowName", cloak()), row(2, "", plain("cd_test_plain"))];
+        for (body, header) in [table_206(&rows, 2, 4), table_legacy(&rows, 2, 4)] {
+            let got = parse_part_prefab_dye_slot_info_lossy(&body, &header);
+            assert_eq!(got.len(), 2);
+            let c = &got[0];
+            assert_eq!((c.key, c.prefab_name.as_str(), c.slot_count()), (0xc000_0001, "cd_test_cloak", 2));
+            assert_eq!(c.slots[0].mat_indices, [0, 1, 0xFF]);
+            assert_eq!(c.slots[0].default_materials, ["cloth", "", ""]);
+            assert_eq!(c.slots[0].mask, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(c.slots[0].tail_name, "cd_test_cloak_belt");
+            let l = &c.slots[0].extra_layers;
+            assert_eq!(l.len(), 1);
+            assert_eq!(l[0].default_materials, ["leather", "", "metal"]);
+            assert_eq!(l[0].mask, [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            assert_eq!(l[0].flag, 7);
+            assert_eq!(c.slots[1].default_materials, ["wool", "metal", "metal"]);
+            assert_eq!(c.slots[1].tail_name, "character/test/cloak.pac");
+            assert!(c.slots[1].extra_layers.is_empty());
+            assert_eq!((got[1].key, got[1].prefab_name.as_str()), (2, "cd_test_plain"));
+        }
+    }
+
+    #[test]
+    fn dye_slot_numbers_follow_the_mask_and_the_channels() {
+        let (body, header) = table_206(&[row(9, "", cloak())], 2, 4);
+        let e = parse_part_prefab_dye_slot_info_lossy(&body, &header).remove(0);
+        // Slot 0 enables 0, its extra layer 1 and 11, slot 1 enables 4.
+        assert_eq!(e.slots[0].dye_slot_bits(), 1);
+        assert_eq!(e.slots[0].extra_layers[0].dye_slot_bits(), (1 << 1) | (1 << 11));
+        assert_eq!(e.dye_slot_bits(), 1 | (1 << 1) | (1 << 4) | (1 << 11));
+        // Channels carry 0, 1 and 4; 0xFF is not a number.
+        assert_eq!(e.channel_dye_slot_bits(), 0b1_0011);
+
+        // Channel 1 has number 1, whose flag is clear; channel 2 is unused.
+        assert_eq!(e.slots[0].active_channels(), [1, 0, 0]);
+        assert_eq!(e.slots[1].active_channels(), [0, 1, 1]);
+        assert_eq!([0, 1, 2, 3].map(|ch| e.slots[0].channel_dye_slot(ch)), [Some(0), Some(1), None, None]);
+
+        assert_eq!(e.dye_slot_material(0), Some("cloth"));
+        // Unnamed on slot 0, named on slot 1.
+        assert_eq!(e.dye_slot_material(1), Some("wool"));
+        assert_eq!(e.dye_slot_material(4), Some("metal"));
+        // An extra layer's flag gives no channel, and 0xFF marks an unused one.
+        assert_eq!(e.dye_slot_material(11), None);
+        assert_eq!(e.dye_slot_material(NO_DYE_SLOT), None);
+    }
+
+    #[test]
+    fn a_number_no_channel_names_reads_as_an_empty_material() {
+        let (body, header) = table_206(&[row(9, "", plain("cd_test_plain"))], 2, 4);
+        let e = parse_part_prefab_dye_slot_info_lossy(&body, &header).remove(0);
+        assert_eq!(e.dye_slot_material(0), Some(""));
+        assert_eq!(e.dye_slot_material(1), None);
+    }
+
+    /// Every field is length-checked: whatever byte a row stops at, that row
+    /// alone drops out.
+    #[test]
+    fn a_row_cut_at_any_byte_is_dropped_alone() {
+        let whole = cloak();
+        assert_eq!(keys_around(whole.clone()), [1, 2, 3]);
+        for cut in 0..whole.len() {
+            assert_eq!(keys_around(whole[..cut].to_vec()), [1, 3], "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_row_off_the_layout_is_dropped_alone() {
+        let one = || slot([0, 0xFF, 0xFF], ["", "", ""], &[0], &[], "a.pac");
+        // Nonzero pad, trailing byte.
+        let mut pad = plain("cd_test");
+        pad[0] = 1;
+        let mut trailing = plain("cd_test");
+        trailing.push(0);
+        // The marker follows the indices, three empty names and the mask.
+        let mut marker = plain("cd_test");
+        let marker_at = 1 + 4 + lp("cd_test").len() + 3 + 12 + 12;
+        assert_eq!(marker[marker_at], 0xFF);
+        marker[marker_at] = 0;
+        // A material name that is not UTF-8.
+        let mut not_utf8 = rest("cd_test", &[slot([0, 0xFF, 0xFF], ["Z", "", ""], &[0], &[], "a.pac")]);
+        let z = not_utf8.iter().position(|&b| b == b'Z').unwrap();
+        not_utf8[z] = 0xFF;
+        let layers = |n: usize| {
+            let l = vec![layer(["", "", ""], &[], 1); n];
+            rest("cd_test", &[slot([0, 0xFF, 0xFF], ["", "", ""], &[0], &l, "a.pac")])
+        };
+        let dropped = [
+            ("pad", pad),
+            ("trailing byte", trailing),
+            ("marker", marker),
+            ("not UTF-8", not_utf8),
+            ("no slots", rest("cd_test", &[])),
+            ("65 slots", rest("cd_test", &vec![one(); 65])),
+            ("no prefab name", plain("")),
+            ("129-byte prefab name", plain(&"n".repeat(129))),
+            ("9 extra layers", layers(9)),
+        ];
+        for (what, bad) in dropped {
+            assert_eq!(keys_around(bad), [1, 3], "{what}");
+        }
+        // The values at the caps are still rows.
+        for ok in [rest("cd_test", &vec![one(); 64]), plain(&"n".repeat(128)), layers(8)] {
+            assert_eq!(keys_around(ok), [1, 2, 3]);
+        }
+    }
+
+    /// The legacy index names rows by key and offset; one that disagrees with
+    /// the body, or points past it, yields no row.
+    #[test]
+    fn an_index_entry_that_misses_its_row_is_dropped() {
+        let rows = [row(1, "", plain("first")), row(2, "", plain("second"))];
+        let (body, header) = table_legacy(&rows, 2, 4);
+        let keys = |header: &[u8]| -> Vec<u32> {
+            parse_part_prefab_dye_slot_info_lossy(&body, header).iter().map(|e| e.key).collect()
+        };
+        assert_eq!(keys(&header), [1, 2]);
+        // Header: u16 count, then (u32 key, u32 offset) per row.
+        let mut wrong_key = header.clone();
+        wrong_key[2] = 77;
+        assert_eq!(keys(&wrong_key), [2]);
+        let mut past_the_end = header.clone();
+        past_the_end[14..18].copy_from_slice(&(body.len() as u32 + 1).to_le_bytes());
+        assert!(keys(&past_the_end).iter().all(|&k| k != 2));
+        assert!(keys(&header[..header.len() - 1]).is_empty());
+    }
+}

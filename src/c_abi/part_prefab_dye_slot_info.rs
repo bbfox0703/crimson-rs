@@ -1615,3 +1615,373 @@ mod tests {
         unsafe { crimson_part_prefab_dye_slot_info_free(h) };
     }
 }
+
+#[cfg(test)]
+pub(crate) mod synthetic_tests {
+    //! The bridge over a hand-built table: no install needed.
+
+    use super::*;
+    use crate::part_prefab_dye_slot_info::test_rows::{layer, rest, slot};
+    use crate::test_synthetic::{row, table_206, table_legacy};
+    use std::ffi::CString;
+    use std::ptr;
+
+    /// Run a two-call string getter: size it, check that a buffer one byte
+    /// short is refused, then read. `Err` is the code of a failed lookup,
+    /// which must report 0 required bytes.
+    pub(crate) fn text(get: impl Fn(*mut u8, usize, *mut usize) -> i32) -> Result<String, i32> {
+        let mut need = usize::MAX;
+        let rc = get(ptr::null_mut(), 0, &mut need);
+        if rc != error::BUFFER_TOO_SMALL {
+            assert_eq!(need, 0);
+            return Err(rc);
+        }
+        let mut buf = vec![0xAAu8; need];
+        assert_eq!(get(buf.as_mut_ptr(), need - 1, &mut need), error::BUFFER_TOO_SMALL);
+        assert_eq!(get(buf.as_mut_ptr(), buf.len(), &mut need), error::OK);
+        assert_eq!((need, buf.pop()), (buf.len() + 1, Some(0)));
+        Ok(String::from_utf8(buf).unwrap())
+    }
+
+    /// A path that is not UTF-8.
+    pub(crate) fn bad_path() -> CString {
+        CString::new([0xFFu8, 0xFE]).unwrap()
+    }
+
+    pub(crate) fn c_path(p: &std::path::Path) -> CString {
+        CString::new(p.to_str().unwrap()).unwrap()
+    }
+
+    const VEST: u32 = 0xc000_0001;
+    const GLOVE: u32 = 5;
+
+    /// `VEST` has two slots, the first with an extra layer; its key repeats on
+    /// a later row. `GLOVE` uses dye slots 3 and 11 alone.
+    fn table() -> (Vec<u8>, Vec<u8>) {
+        let vest = [
+            slot(
+                [0, 1, 0xFF],
+                ["cloth", "leather", ""],
+                &[1],
+                &[layer(["silk", "", "metal"], &[0, 1, 9], 7)],
+                "cd_test_vest_belt",
+            ),
+            slot([4, 4, 2], ["", "", ""], &[4], &[], "character/test/vest.pac"),
+        ];
+        let glove = slot([11, 11, 3], ["", "", "metal"], &[3, 11], &[], "character/test/glove.pac");
+        table_206(
+            &[
+                row(VEST as u64, "", rest("cd_test_vest", &vest)),
+                row(GLOVE as u64, "", rest("cd_test_glove", std::slice::from_ref(&glove))),
+                row(VEST as u64, "", rest("cd_test_repeat", std::slice::from_ref(&glove))),
+            ],
+            2,
+            4,
+        )
+    }
+
+    fn load((body, header): &(Vec<u8>, Vec<u8>)) -> (i32, *mut CrimsonPartPrefabDyeSlotInfoHandle) {
+        let mut h = ptr::dangling_mut();
+        let rc = unsafe {
+            crimson_part_prefab_dye_slot_info_load_from_bytes(
+                body.as_ptr(), body.len(), header.as_ptr(), header.len(), &mut h,
+            )
+        };
+        (rc, h)
+    }
+
+    /// `(rc, value)` of a getter with a `u32` out-param that starts dirty.
+    fn num(get: impl Fn(*mut u32) -> i32) -> (i32, u32) {
+        let mut v = u32::MAX;
+        let rc = get(&mut v);
+        (rc, v)
+    }
+
+    /// `(rc, bytes)` of a 3-byte getter; the 4th byte must stay untouched.
+    fn three(get: impl Fn(*mut u8) -> i32) -> (i32, [u8; 3]) {
+        let mut v = [0xAAu8; 4];
+        let rc = get(v.as_mut_ptr());
+        assert_eq!(v[3], 0xAA);
+        (rc, [v[0], v[1], v[2]])
+    }
+
+    #[test]
+    fn rows_enumerate_in_table_order_and_a_repeated_key_keeps_its_first_row() {
+        let (rc, h) = load(&table());
+        assert_eq!(rc, error::OK);
+        unsafe {
+            assert_eq!(num(|o| crimson_part_prefab_dye_slot_info_entry_count(h, o)), (error::OK, 2));
+            assert_eq!(num(|o| crimson_part_prefab_dye_slot_info_get_entry_key(h, 0, o)), (error::OK, VEST));
+            assert_eq!(num(|o| crimson_part_prefab_dye_slot_info_get_entry_key(h, 1, o)), (error::OK, GLOVE));
+            assert_eq!(num(|o| crimson_part_prefab_dye_slot_info_get_entry_key(h, 2, o)), (error::OUT_OF_RANGE, 0));
+            let name = |k| text(|b, n, r| crimson_part_prefab_dye_slot_info_lookup_prefab_name(h, k, b, n, r));
+            assert_eq!(name(VEST).as_deref(), Ok("cd_test_vest"));
+            assert_eq!(name(GLOVE).as_deref(), Ok("cd_test_glove"));
+            assert_eq!(name(6), Err(error::NOT_FOUND));
+            let count = |k| num(|o| crimson_part_prefab_dye_slot_info_lookup_slot_count(h, k, o));
+            assert_eq!([count(VEST), count(GLOVE)], [(error::OK, 2), (error::OK, 1)]);
+            assert_eq!(count(6), (error::NOT_FOUND, 0));
+            crimson_part_prefab_dye_slot_info_free(h);
+        }
+    }
+
+    #[test]
+    fn slot_strings_and_indices_read_per_slot() {
+        let (_, h) = load(&table());
+        unsafe {
+            let mat = |k, s, m| {
+                text(|b, n, r| crimson_part_prefab_dye_slot_info_lookup_slot_default_material(h, k, s, m, b, n, r))
+            };
+            assert_eq!([mat(VEST, 0, 0), mat(VEST, 0, 1), mat(VEST, 0, 2)], [Ok("cloth".into()), Ok("leather".into()), Ok("".into())]);
+            assert_eq!(mat(VEST, 0, 3), Err(error::OUT_OF_RANGE));
+            assert_eq!(mat(VEST, 2, 0), Err(error::OUT_OF_RANGE));
+            assert_eq!(mat(6, 0, 0), Err(error::NOT_FOUND));
+
+            let tail = |k, s| text(|b, n, r| crimson_part_prefab_dye_slot_info_lookup_slot_tail_name(h, k, s, b, n, r));
+            assert_eq!(tail(VEST, 0).as_deref(), Ok("cd_test_vest_belt"));
+            assert_eq!(tail(VEST, 1).as_deref(), Ok("character/test/vest.pac"));
+            assert_eq!(tail(VEST, 2), Err(error::OUT_OF_RANGE));
+            assert_eq!(tail(6, 0), Err(error::NOT_FOUND));
+
+            let idx = |k, s| three(|o| crimson_part_prefab_dye_slot_info_lookup_slot_mat_indices(h, k, s, o));
+            assert_eq!(idx(VEST, 0), (error::OK, [0, 1, 0xFF]));
+            assert_eq!(idx(VEST, 1), (error::OK, [4, 4, 2]));
+            assert_eq!(idx(VEST, 2), (error::OUT_OF_RANGE, [0; 3]));
+            assert_eq!(idx(6, 0), (error::NOT_FOUND, [0; 3]));
+            crimson_part_prefab_dye_slot_info_free(h);
+        }
+    }
+
+    /// The 3-byte getter shows the flags of dye slots 0 to 2 alone, so a slot
+    /// that uses 3 and 11 reads all zero there. The channel flags, the bits
+    /// and the 12-byte getter all see it.
+    #[test]
+    fn the_three_byte_mask_misses_what_the_other_mask_getters_show() {
+        let (_, h) = load(&table());
+        unsafe {
+            let short = |k, s| three(|o| crimson_part_prefab_dye_slot_info_lookup_slot_mask(h, k, s, o));
+            assert_eq!(short(VEST, 0), (error::OK, [0, 1, 0]));
+            assert_eq!(short(GLOVE, 0), (error::OK, [0, 0, 0]));
+            assert_eq!(short(GLOVE, 1), (error::OUT_OF_RANGE, [0; 3]));
+            assert_eq!(short(6, 0), (error::NOT_FOUND, [0; 3]));
+
+            let active = |k, s| three(|o| crimson_part_prefab_dye_slot_info_lookup_slot_active_channels(h, k, s, o));
+            assert_eq!(active(GLOVE, 0), (error::OK, [1, 1, 1]));
+            assert_eq!(active(VEST, 0), (error::OK, [0, 1, 0]));
+            assert_eq!(active(VEST, 1), (error::OK, [1, 1, 0]));
+            assert_eq!(active(VEST, 2), (error::OUT_OF_RANGE, [0; 3]));
+            assert_eq!(active(6, 0), (error::NOT_FOUND, [0; 3]));
+
+            let bits = |k, s| num(|o| crimson_part_prefab_dye_slot_info_lookup_slot_dye_slot_bits(h, k, s, o));
+            assert_eq!(bits(GLOVE, 0), (error::OK, (1 << 3) | (1 << 11)));
+            assert_eq!(bits(VEST, 1), (error::OK, 1 << 4));
+            assert_eq!(bits(VEST, 2), (error::OUT_OF_RANGE, 0));
+            assert_eq!(bits(6, 0), (error::NOT_FOUND, 0));
+
+            let full = |k, s, buf: &mut [u8]| {
+                let mut need = usize::MAX;
+                let rc = crimson_part_prefab_dye_slot_info_lookup_slot_mask_full(
+                    h, k, s, buf.as_mut_ptr(), buf.len(), &mut need,
+                );
+                (rc, need)
+            };
+            let mut buf = [0xAAu8; 13];
+            assert_eq!(full(GLOVE, 0, &mut buf[..11]), (error::BUFFER_TOO_SMALL, 12));
+            assert_eq!(buf, [0xAA; 13]);
+            assert_eq!(full(GLOVE, 0, &mut buf), (error::OK, 12));
+            assert_eq!(buf, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0xAA]);
+            assert_eq!(full(GLOVE, 1, &mut buf), (error::OUT_OF_RANGE, 0));
+            assert_eq!(full(6, 0, &mut buf), (error::NOT_FOUND, 0));
+            crimson_part_prefab_dye_slot_info_free(h);
+        }
+    }
+
+    #[test]
+    fn prefab_level_lookups_union_slots_and_extra_layers() {
+        let (_, h) = load(&table());
+        unsafe {
+            let bits = |k| num(|o| crimson_part_prefab_dye_slot_info_lookup_dye_slot_bits(h, k, o));
+            // Slot 0 enables 1, its layer 0, 1 and 9, slot 1 enables 4.
+            assert_eq!(bits(VEST), (error::OK, 0b10_0001_0011));
+            assert_eq!(bits(6), (error::NOT_FOUND, 0));
+
+            let mat = |k, no| {
+                text(|b, n, r| crimson_part_prefab_dye_slot_info_lookup_dye_slot_material(h, k, no, b, n, r))
+            };
+            assert_eq!(mat(VEST, 0).as_deref(), Ok("cloth"));
+            assert_eq!(mat(VEST, 1).as_deref(), Ok("leather"));
+            assert_eq!(mat(VEST, 4).as_deref(), Ok(""));
+            assert_eq!(mat(VEST, 9), Err(error::OUT_OF_RANGE));
+            // 256 does not wrap to dye slot 0.
+            assert_eq!(mat(VEST, 256), Err(error::OUT_OF_RANGE));
+            assert_eq!(mat(6, 0), Err(error::NOT_FOUND));
+            crimson_part_prefab_dye_slot_info_free(h);
+        }
+    }
+
+    #[test]
+    fn extra_layer_getters_read_the_layer_and_check_every_index() {
+        let (_, h) = load(&table());
+        unsafe {
+            let count = |k, s| num(|o| crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_count(h, k, s, o));
+            assert_eq!([count(VEST, 0), count(VEST, 1)], [(error::OK, 1), (error::OK, 0)]);
+            let mat = |k, s, l, m| {
+                text(|b, n, r| {
+                    crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_material(h, k, s, l, m, b, n, r)
+                })
+            };
+            assert_eq!([mat(VEST, 0, 0, 0), mat(VEST, 0, 0, 1), mat(VEST, 0, 0, 2)], [Ok("silk".into()), Ok("".into()), Ok("metal".into())]);
+            assert_eq!(mat(VEST, 0, 0, 3), Err(error::OUT_OF_RANGE));
+
+            let bits = |k, s, l| {
+                num(|o| crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_dye_slot_bits(h, k, s, l, o))
+            };
+            let short =
+                |k, s, l| three(|o| crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_mask(h, k, s, l, o));
+            let full = |k, s, l| {
+                let (mut buf, mut need) = ([0xAAu8; 12], usize::MAX);
+                let rc = crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_mask_full(
+                    h, k, s, l, buf.as_mut_ptr(), buf.len(), &mut need,
+                );
+                (rc, need, buf)
+            };
+            let flag = |k, s, l| {
+                let mut f = 0xAAu8;
+                (crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_flag(h, k, s, l, &mut f), f)
+            };
+            assert_eq!(bits(VEST, 0, 0), (error::OK, 0b10_0000_0011));
+            assert_eq!(short(VEST, 0, 0), (error::OK, [1, 1, 0]));
+            assert_eq!(full(VEST, 0, 0), (error::OK, 12, [1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]));
+            assert_eq!(flag(VEST, 0, 0), (error::OK, 7));
+
+            // An unknown key, a slot past the row, a layer past the slot.
+            assert_eq!(count(6, 0), (error::NOT_FOUND, 0));
+            assert_eq!(count(VEST, 2), (error::OUT_OF_RANGE, 0));
+            for (k, s, l, rc) in [
+                (6, 0, 0, error::NOT_FOUND),
+                (VEST, 2, 0, error::OUT_OF_RANGE),
+                (VEST, 0, 1, error::OUT_OF_RANGE),
+                (VEST, 1, 0, error::OUT_OF_RANGE),
+            ] {
+                assert_eq!(mat(k, s, l, 0), Err(rc));
+                assert_eq!(bits(k, s, l), (rc, 0));
+                assert_eq!(short(k, s, l), (rc, [0; 3]));
+                assert_eq!(full(k, s, l), (rc, 0, [0xAA; 12]));
+                assert_eq!(flag(k, s, l), (rc, 0));
+            }
+            crimson_part_prefab_dye_slot_info_free(h);
+        }
+    }
+
+    #[test]
+    fn a_table_that_does_not_read_is_an_error_not_an_empty_handle() {
+        // The layout before 2.06: a header without names.
+        let old = table_legacy(&[row(1, "", rest("cd_test", &[slot([0; 3], [""; 3], &[], &[], "a.pac")]))], 2, 4);
+        assert_eq!(load(&old), (error::BODY_PARSE, ptr::null_mut()));
+        // A readable header over rows of another shape.
+        let drifted = table_206(&[row(1, "", vec![9u8; 40])], 2, 4);
+        assert_eq!(load(&drifted), (error::BODY_PARSE, ptr::null_mut()));
+    }
+
+    #[test]
+    fn load_from_file_reads_the_pair_and_tells_bad_paths_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (body, header) = table();
+        let (bp, hp, junk) = (dir.path().join("t.body"), dir.path().join("t.header"), dir.path().join("junk"));
+        std::fs::write(&bp, body).unwrap();
+        std::fs::write(&hp, header).unwrap();
+        std::fs::write(&junk, [0xFFu8; 9]).unwrap();
+        let load = |b: &CString, hd: &CString| {
+            let mut h = ptr::dangling_mut();
+            let rc = unsafe { crimson_part_prefab_dye_slot_info_load_from_file(b.as_ptr(), hd.as_ptr(), &mut h) };
+            (rc, h)
+        };
+        let (b, hd, missing) = (c_path(&bp), c_path(&hp), c_path(&dir.path().join("none")));
+        let (rc, h) = load(&b, &hd);
+        assert_eq!(rc, error::OK);
+        assert_eq!(num(|o| unsafe { crimson_part_prefab_dye_slot_info_entry_count(h, o) }), (error::OK, 2));
+        unsafe { crimson_part_prefab_dye_slot_info_free(h) };
+
+        let null = ptr::null_mut();
+        assert_eq!(load(&bad_path(), &hd), (error::INVALID_PATH, null));
+        assert_eq!(load(&b, &bad_path()), (error::INVALID_PATH, null));
+        assert_eq!(load(&missing, &hd), (error::IO, null));
+        assert_eq!(load(&b, &missing), (error::IO, null));
+        assert_eq!(load(&b, &c_path(&junk)), (error::BODY_PARSE, null));
+        let mut h = ptr::null_mut();
+        unsafe {
+            assert_eq!(crimson_part_prefab_dye_slot_info_load_from_file(ptr::null(), hd.as_ptr(), &mut h), error::NULL_ARG);
+            assert_eq!(crimson_part_prefab_dye_slot_info_load_from_file(b.as_ptr(), ptr::null(), &mut h), error::NULL_ARG);
+            assert_eq!(crimson_part_prefab_dye_slot_info_load_from_file(b.as_ptr(), hd.as_ptr(), ptr::null_mut()), error::NULL_ARG);
+        }
+    }
+
+    /// A null handle, a null out-param, and a null buffer with a length are
+    /// all refused, on every getter.
+    #[test]
+    fn every_getter_refuses_null_pointers() {
+        use super::{
+            crimson_part_prefab_dye_slot_info_entry_count as entry_count,
+            crimson_part_prefab_dye_slot_info_get_entry_key as entry_key,
+            crimson_part_prefab_dye_slot_info_lookup_dye_slot_bits as prefab_bits,
+            crimson_part_prefab_dye_slot_info_lookup_dye_slot_material as dye_material,
+            crimson_part_prefab_dye_slot_info_lookup_prefab_name as prefab_name,
+            crimson_part_prefab_dye_slot_info_lookup_slot_active_channels as active,
+            crimson_part_prefab_dye_slot_info_lookup_slot_count as slot_count,
+            crimson_part_prefab_dye_slot_info_lookup_slot_default_material as material,
+            crimson_part_prefab_dye_slot_info_lookup_slot_dye_slot_bits as slot_bits,
+            crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_count as layer_count,
+            crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_dye_slot_bits as layer_bits,
+            crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_flag as layer_flag,
+            crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_mask as layer_mask,
+            crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_mask_full as layer_mask_full,
+            crimson_part_prefab_dye_slot_info_lookup_slot_extra_layer_material as layer_material,
+            crimson_part_prefab_dye_slot_info_lookup_slot_mask as mask,
+            crimson_part_prefab_dye_slot_info_lookup_slot_mask_full as mask_full,
+            crimson_part_prefab_dye_slot_info_lookup_slot_mat_indices as mat_indices,
+            crimson_part_prefab_dye_slot_info_lookup_slot_tail_name as tail,
+        };
+        let (_, live) = load(&table());
+        let live = live.cast_const();
+        let rc = unsafe {
+            crimson_part_prefab_dye_slot_info_load_from_bytes(ptr::null(), 0, ptr::null(), 0, ptr::null_mut())
+        };
+        assert_eq!(rc, error::NULL_ARG);
+        let (mut w, mut b, mut need) = (0u32, [0u8; 3], 0usize);
+        let (nb, nw) = (ptr::null_mut::<u8>(), ptr::null_mut::<u32>());
+        unsafe {
+            for (h, o, w) in [(ptr::null(), b.as_mut_ptr(), &raw mut w), (live, nb, nw)] {
+                let codes = [
+                    entry_count(h, w),
+                    entry_key(h, 0, w),
+                    slot_count(h, VEST, w),
+                    prefab_bits(h, VEST, w),
+                    slot_bits(h, VEST, 0, w),
+                    layer_count(h, VEST, 0, w),
+                    layer_bits(h, VEST, 0, 0, w),
+                    mat_indices(h, VEST, 0, o),
+                    mask(h, VEST, 0, o),
+                    active(h, VEST, 0, o),
+                    layer_mask(h, VEST, 0, 0, o),
+                    layer_flag(h, VEST, 0, 0, o),
+                ];
+                assert_eq!(codes, [error::NULL_ARG; 12]);
+            }
+            // The buffer getters: no handle, no `required`, a length without a buffer.
+            for (h, len, r) in [(ptr::null(), 0, &raw mut need), (live, 0, ptr::null_mut()), (live, 8, &raw mut need)] {
+                let codes = [
+                    prefab_name(h, VEST, nb, len, r),
+                    material(h, VEST, 0, 0, nb, len, r),
+                    tail(h, VEST, 0, nb, len, r),
+                    mask_full(h, VEST, 0, nb, len, r),
+                    dye_material(h, VEST, 0, nb, len, r),
+                    layer_material(h, VEST, 0, 0, 0, nb, len, r),
+                    layer_mask_full(h, VEST, 0, 0, nb, len, r),
+                ];
+                assert_eq!(codes, [error::NULL_ARG; 7]);
+            }
+            crimson_part_prefab_dye_slot_info_free(live.cast_mut());
+            crimson_part_prefab_dye_slot_info_free(ptr::null_mut());
+        }
+    }
+}

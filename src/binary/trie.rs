@@ -614,4 +614,119 @@ mod tests {
         assert_eq!(trie.get_string(offsets[0]).unwrap(), "");
         assert_eq!(trie.get_string(offsets[1]).unwrap(), "a/b");
     }
+
+    /// One [`TrieEncoding::RelativeParent`] node with a one-byte distance.
+    fn node(distance: u8, text: &str) -> Vec<u8> {
+        [&[distance, text.len() as u8], text.as_bytes()].concat()
+    }
+
+    /// What a damaged buffer can hold where a node should be. Each is an error
+    /// of its own kind: missing bytes, or bytes that cannot be a node.
+    #[test]
+    fn test_trie_damaged_nodes_are_errors() {
+        use TrieEncoding::{AbsoluteParent, RelativeParent};
+        use io::ErrorKind::{InvalidData, UnexpectedEof};
+        let root = (-1i32).to_le_bytes();
+        for (what, encoding, buf, offset, kind) in [
+            ("negative offset", AbsoluteParent, node(0, "a"), -2, UnexpectedEof),
+            ("offset past the end", RelativeParent, node(0, "a"), 3, UnexpectedEof),
+            ("parent field cut", AbsoluteParent, root[..3].to_vec(), 0, UnexpectedEof),
+            ("no length byte", AbsoluteParent, root.to_vec(), 0, UnexpectedEof),
+            ("text cut", RelativeParent, vec![0, 3, b'a', b'b'], 0, UnexpectedEof),
+            ("text not UTF-8", RelativeParent, vec![0, 1, 0xFF], 0, InvalidData),
+            ("distance cut", RelativeParent, vec![0x80, 0x80], 0, UnexpectedEof),
+            ("distance over 32 bits", RelativeParent, vec![0x80, 0x80, 0x80, 0x80, 0x80, 1, 0], 0, InvalidData),
+            // Six bytes that add up to 0, which would pass for a root.
+            ("padded distance over 32 bits", RelativeParent, vec![0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, b'a'], 0, InvalidData),
+        ] {
+            let err = TrieStringBuffer::with_encoding(buf, encoding).get_string(offset).unwrap_err();
+            assert_eq!(err.kind(), kind, "{what}: {err}");
+        }
+    }
+
+    /// Names stop at [`MAX_TRIE_STRING`]: 16 links of 255 bytes resolve, 17 are
+    /// refused, also when the first 16 come out of the cache.
+    #[test]
+    fn test_trie_name_length_is_bounded() {
+        let text = "n".repeat(255);
+        let mut buf = node(0, &text);
+        for _ in 1..17 {
+            // ULEB128 of 257, then 258: the nodes after the first hold a
+            // two-byte distance.
+            let distance: [u8; 2] = if buf.len() == 257 { [0x81, 0x02] } else { [0x82, 0x02] };
+            buf.extend(distance);
+            buf.push(255);
+            buf.extend(text.as_bytes());
+        }
+        let last = buf.len() as i32 - 258;
+        let mut trie = TrieStringBuffer::with_encoding(buf, TrieEncoding::RelativeParent);
+        assert_eq!(trie.get_string(last - 258).unwrap().len(), 16 * 255);
+        assert_eq!(trie.get_string(last).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// A name reads the same whether its ancestors were resolved before it or
+    /// not.
+    #[test]
+    fn test_trie_resolution_order_does_not_matter() {
+        let buf = [node(0, "ui"), node(4, "/icon"), node(7, "_b"), node(11, "_c")].concat();
+        let names = [(0, "ui"), (4, "ui/icon"), (11, "ui/icon_b"), (15, "ui/icon_c")];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 3, 0, 1]] {
+            let mut trie = TrieStringBuffer::with_encoding(buf.clone(), TrieEncoding::RelativeParent);
+            for i in order.into_iter().chain(order) {
+                assert_eq!(trie.get_string(names[i].0).unwrap(), names[i].1, "order {order:?}");
+            }
+        }
+        assert_eq!(TrieStringBuffer::new(buf.clone()).raw_data(), buf);
+    }
+
+    /// Siblings that are prefixes of one another, in every insertion order,
+    /// and a repeated name.
+    #[test]
+    fn test_build_trie_names_that_are_prefixes_of_others() {
+        for strings in [
+            ["d/icon_large", "d/icon", "d/ic", "d/icon_small", "d/icon"],
+            ["d/ic", "d/icon", "d/icon_large", "d/icon", "d/icon_small"],
+            ["d/icon", "d/icon_small", "d/icon", "d/icon_large", "d/ic"],
+        ] {
+            let (buf, offsets) = build_trie_buffer(&strings);
+            // "d", "/ic", "on", "_", "large", "small": each fragment once.
+            assert_eq!(buf.len(), 6 * 2 + "d/icon_largesmall".len(), "{strings:?}");
+            let mut trie = TrieStringBuffer::with_encoding(buf, TrieEncoding::RelativeParent);
+            for (offset, s) in offsets.iter().zip(strings) {
+                assert_eq!(trie.get_string(*offset).unwrap(), s);
+            }
+        }
+    }
+
+    /// Distances of 128 and more take a multi-byte ULEB128.
+    #[test]
+    fn test_build_trie_writes_long_distances() {
+        let far: Vec<String> = (0..100).map(|i| format!("root/{}{i}", char::from(b'a' + i % 26))).collect();
+        let strings: Vec<&str> = far.iter().map(String::as_str).collect();
+        let (buf, offsets) = build_trie_buffer(&strings);
+        assert!(buf.len() > 256);
+        let mut trie = TrieStringBuffer::with_encoding(buf, TrieEncoding::RelativeParent);
+        for (offset, s) in offsets.iter().zip(&strings) {
+            assert_eq!(trie.get_string(*offset).unwrap(), *s);
+        }
+    }
+
+    #[test]
+    fn test_cstring_read_errors() {
+        assert_eq!(read_cstring(b"a\0\0", 2).unwrap(), "");
+        assert_eq!(read_cstring(b"abc", 0).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read_cstring(b"abc\0", 9).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read_cstring(b"\xFF\0", 0).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// 127 is the last distance that fits one ULEB128 byte. A root node of `n`
+    /// characters is `n + 2` bytes, which is its child's distance.
+    #[test]
+    fn test_build_trie_distance_width_changes_at_128() {
+        for (n, distance) in [(125, &[0x7F][..]), (126, &[0x80, 0x01][..])] {
+            let (buf, offsets) = build_trie_buffer(&[&format!("{}/a", "x".repeat(n))]);
+            assert_eq!(offsets, [n as i32 + 2]);
+            assert_eq!(buf[n + 2..], [distance, &[2], b"/a"].concat());
+        }
+    }
 }

@@ -291,4 +291,20 @@ mod tests {
         // `Mission_Intro_Tutorial_I` -> "Unfamiliar Lands" in the English PALOC.
         assert_eq!(paloc_key("Mission_Intro_Tutorial_I", TITLE_NAMESPACE), 8_122_573_288_984_543_489);
     }
+
+    /// The pair parser lists the header's rows and never falls back to a scan.
+    #[test]
+    fn mission_info_pair_refuses_what_the_header_does_not_describe() {
+        use crate::test_synthetic::{row, table_206, table_legacy};
+        let rows = [row(1_000_001, "Mission_One", [0; 8]), row(0xFFFF_0001, "Challenge_Two", [0; 8])];
+        let (body, header) = table_206(&rows, 2, 4);
+        let parsed: Vec<(u32, String)> =
+            parse_mission_info_pair(&body, &header).unwrap().into_iter().map(|e| (e.key, e.name)).collect();
+        assert_eq!(parsed, [(1_000_001, "Mission_One".to_owned()), (0xFFFF_0001, "Challenge_Two".to_owned())]);
+
+        assert!(parse_mission_info_pair(&body, &[]).is_none(), "empty header");
+        assert!(parse_mission_info_pair(&body[..body.len() - 1], &header).is_none(), "short body");
+        let (body, header) = table_legacy(&rows, 2, 4);
+        assert!(parse_mission_info_pair(&body, &header).is_none(), "pre-2.06 pair");
+    }
 }

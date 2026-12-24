@@ -609,4 +609,118 @@ mod tests {
         assert_eq!(rc, error::BODY_PARSE);
         assert!(handle.is_null());
     }
+
+    fn load(bytes: &[u8]) -> *mut CrimsonPalocHandle {
+        let mut handle = ptr::null_mut();
+        assert_eq!(unsafe { crimson_paloc_load_from_bytes(bytes.as_ptr(), bytes.len(), &mut handle) }, error::OK);
+        handle
+    }
+
+    /// The file loader reads both the bare list and the container, and gives a
+    /// path that is not UTF-8 and a file that does not parse their own codes.
+    #[test]
+    fn c_abi_paloc_load_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.paloc");
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        for bytes in [synthesise_paloc(), crate::binary::paloc::wrap_container(&synthesise_paloc()).unwrap()] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut handle = ptr::null_mut();
+            assert_eq!(unsafe { crimson_paloc_load_from_file(path_c.as_ptr(), &mut handle) }, error::OK);
+            assert_eq!(read_lookup(handle, "ITEM_POTION").as_deref(), Some("Health Potion"));
+            unsafe { crimson_paloc_free(handle) };
+        }
+
+        std::fs::write(&path, [0; 32]).unwrap();
+        for (p, code) in [(path_c.as_c_str(), error::BODY_PARSE), (c"\xFF", error::INVALID_PATH)] {
+            let mut handle = ptr::dangling_mut::<CrimsonPalocHandle>();
+            assert_eq!(unsafe { crimson_paloc_load_from_file(p.as_ptr(), &mut handle) }, code);
+            assert!(handle.is_null(), "a failed load leaves no handle");
+        }
+        let mut handle = ptr::null_mut();
+        assert_eq!(unsafe { crimson_paloc_load_from_file(ptr::null(), &mut handle) }, error::NULL_ARG);
+        assert_eq!(unsafe { crimson_paloc_load_from_file(path_c.as_ptr(), ptr::null_mut()) }, error::NULL_ARG);
+    }
+
+    /// Null input of length 0 is an empty file, which has no entry count.
+    #[test]
+    fn c_abi_paloc_empty_input_is_body_parse() {
+        let mut handle = ptr::null_mut();
+        assert_eq!(unsafe { crimson_paloc_load_from_bytes(ptr::null(), 0, &mut handle) }, error::BODY_PARSE);
+        assert_eq!(unsafe { crimson_paloc_load_from_bytes(ptr::null(), 1, &mut handle) }, error::NULL_ARG);
+    }
+
+    /// A repeated key looks up its first value, the one it enumerates first;
+    /// both entries stay in the list.
+    #[test]
+    fn c_abi_paloc_first_entry_wins_for_a_repeated_key() {
+        let mut bytes = Vec::new();
+        for value in ["first", "second"] {
+            bytes.extend(1u64.to_le_bytes());
+            bytes.extend(crate::test_synthetic::lp("KEY"));
+            bytes.extend(crate::test_synthetic::lp(value));
+        }
+        bytes.extend(2u32.to_le_bytes());
+        let handle = load(&bytes);
+        assert_eq!(read_lookup(handle, "KEY").as_deref(), Some("first"));
+        let table = unsafe { &*handle };
+        assert_eq!((table.lookup_str("KEY"), table.lookup_str("key")), (Some("first"), None));
+        let mut count = 0;
+        assert_eq!(unsafe { crimson_paloc_entry_count(handle, &mut count) }, error::OK);
+        assert_eq!(count, 2);
+        unsafe { crimson_paloc_free(handle) };
+    }
+
+    /// `get_entry` writes nothing unless both buffers fit, and reports both
+    /// sizes either way.
+    #[test]
+    fn c_abi_paloc_get_entry_needs_both_buffers() {
+        let handle = load(&synthesise_paloc());
+        let (key_size, value_size) = ("ITEM_POTION".len() + 1, "Health Potion".len() + 1);
+        for (key_len, value_len, code) in [
+            (key_size, value_size - 1, error::BUFFER_TOO_SMALL),
+            (key_size - 1, value_size, error::BUFFER_TOO_SMALL),
+            (key_size, value_size, error::OK),
+        ] {
+            let (mut key, mut value) = (vec![0xEE; key_len], vec![0xEE; value_len]);
+            let (mut key_req, mut value_req) = (0, 0);
+            let rc = unsafe {
+                crimson_paloc_get_entry(
+                    handle, 1, key.as_mut_ptr(), key_len, &mut key_req, value.as_mut_ptr(), value_len, &mut value_req,
+                )
+            };
+            assert_eq!((rc, key_req, value_req), (code, key_size, value_size));
+            if code == error::OK {
+                assert_eq!((&key[..], &value[..]), (&b"ITEM_POTION\0"[..], &b"Health Potion\0"[..]));
+            } else {
+                assert!(key.iter().chain(&value).all(|&b| b == 0xEE));
+            }
+        }
+        unsafe { crimson_paloc_free(handle) };
+    }
+
+    /// A buffer or key pointer may be null only with length 0, and a key that
+    /// is not UTF-8 is refused rather than read as absent.
+    #[test]
+    fn c_abi_paloc_bad_arguments() {
+        let handle = load(&synthesise_paloc());
+        let (mut a, mut b) = (0usize, 0usize);
+        let null = ptr::null_mut::<u8>();
+        let key = b"ITEM_GOLD";
+        unsafe {
+            assert_eq!(crimson_paloc_lookup(handle, ptr::null(), 3, null, 0, &mut a), error::NULL_ARG);
+            assert_eq!(crimson_paloc_lookup(handle, key.as_ptr(), 9, null, 5, &mut a), error::NULL_ARG);
+            assert_eq!(crimson_paloc_lookup(handle, key.as_ptr(), 9, null, 0, ptr::null_mut()), error::NULL_ARG);
+            assert_eq!(crimson_paloc_lookup(handle, b"\xFF".as_ptr(), 1, null, 0, &mut a), error::NULL_ARG);
+            // The empty key is a key like any other, and not in this table.
+            assert_eq!(crimson_paloc_lookup(handle, ptr::null(), 0, null, 0, &mut a), error::NOT_FOUND);
+            assert_eq!(crimson_paloc_get_entry(ptr::null(), 0, null, 0, &mut a, null, 0, &mut b), error::NULL_ARG);
+            assert_eq!(crimson_paloc_get_entry(handle, 0, null, 0, ptr::null_mut(), null, 0, &mut b), error::NULL_ARG);
+            assert_eq!(crimson_paloc_get_entry(handle, 0, null, 0, &mut a, null, 0, ptr::null_mut()), error::NULL_ARG);
+            assert_eq!(crimson_paloc_get_entry(handle, 0, null, 1, &mut a, null, 0, &mut b), error::NULL_ARG);
+            assert_eq!(crimson_paloc_get_entry(handle, 0, null, 0, &mut a, null, 1, &mut b), error::NULL_ARG);
+            assert_eq!(crimson_paloc_entry_count(handle, ptr::null_mut()), error::NULL_ARG);
+            crimson_paloc_free(handle);
+        }
+    }
 }

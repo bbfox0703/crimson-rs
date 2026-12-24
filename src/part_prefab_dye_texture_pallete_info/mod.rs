@@ -420,3 +420,128 @@ mod tests {
         }
     }
 }
+
+/// Hand-written `partprefabdyetexturepalleteinfo` rows, laid out as the module
+/// docs describe them. The C ABI tests build their tables from them too.
+#[cfg(test)]
+pub(crate) mod test_rows {
+    use crate::test_synthetic::lp;
+
+    /// Material, icon, texture, variant name, variant value.
+    pub(crate) fn sub(strings: [&str; 4], variant_value: f32) -> Vec<u8> {
+        let mut b: Vec<u8> = strings.iter().flat_map(|s| lp(s)).collect();
+        b.extend(variant_value.to_le_bytes());
+        b
+    }
+
+    /// A row after its u16 key: pad, the key again as u32, sub count, subs.
+    pub(crate) fn rest(key: u32, subs: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0];
+        b.extend(key.to_le_bytes());
+        b.extend((subs.len() as u32).to_le_bytes());
+        b.extend(subs.concat());
+        b
+    }
+}
+
+#[cfg(test)]
+mod synthetic_tests {
+    use super::test_rows::{rest, sub};
+    use super::*;
+    use crate::test_synthetic::{row, table_206, table_legacy};
+
+    fn wool() -> Vec<u8> {
+        sub(["cloth", "ui/icon_wool.dds", "character/tex_wool.dds", "wool"], 0.25)
+    }
+
+    fn metal() -> Vec<u8> {
+        sub(["metal", "ui/icon_metal.dds", "character/tex_metal.dds", ""], -1.0)
+    }
+
+    /// The keys that survive when `bad` is row 2 between two good rows.
+    fn keys_around(bad: Vec<u8>) -> Vec<u32> {
+        let rows = [row(1, "", rest(1, &[wool()])), row(2, "", bad), row(3, "", rest(3, &[metal()]))];
+        let (body, header) = table_206(&rows, 2, 2);
+        parse_part_prefab_dye_texture_pallete_info_lossy(&body, &header).iter().map(|e| e.key).collect()
+    }
+
+    #[test]
+    fn both_table_layouts_read_every_field() {
+        let rows = [row(0, "", rest(0, &[metal()])), row(0x1234, "Named_Row", rest(0x1234, &[wool(), metal()]))];
+        for (body, header) in [table_206(&rows, 2, 2), table_legacy(&rows, 2, 2)] {
+            let got = parse_part_prefab_dye_texture_pallete_info_lossy(&body, &header);
+            assert_eq!(got.iter().map(|e| (e.key, e.subs.len())).collect::<Vec<_>>(), [(0, 1), (0x1234, 2)]);
+            let s = &got[1].subs[0];
+            assert_eq!(
+                [&s.material_name, &s.icon_path, &s.texture_path, &s.variant_name],
+                ["cloth", "ui/icon_wool.dds", "character/tex_wool.dds", "wool"]
+            );
+            assert_eq!(s.variant_value, 0.25);
+            assert_eq!(got[1].subs[1].material_name, "metal");
+            assert_eq!(got[1].subs[1].variant_value, -1.0);
+        }
+    }
+
+    #[test]
+    fn a_row_cut_at_any_byte_is_dropped_alone() {
+        let whole = rest(2, &[wool(), metal()]);
+        assert_eq!(keys_around(whole.clone()), [1, 2, 3]);
+        for cut in 0..whole.len() {
+            assert_eq!(keys_around(whole[..cut].to_vec()), [1, 3], "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_row_off_the_layout_is_dropped_alone() {
+        let mut pad = rest(2, &[wool()]);
+        pad[0] = 1;
+        let mut trailing = rest(2, &[wool()]);
+        trailing.push(0);
+        let mut not_utf8 = rest(2, &[wool()]);
+        // Pad, key copy, sub count, then the first name's length prefix.
+        not_utf8[13] = 0xFF;
+        let dropped = [
+            ("pad", pad),
+            ("trailing byte", trailing),
+            ("not UTF-8", not_utf8),
+            ("key copy of another row", rest(9, &[wool()])),
+            ("no subs", rest(2, &[])),
+            ("17 subs", rest(2, &vec![wool(); 17])),
+        ];
+        for (what, bad) in dropped {
+            assert_eq!(keys_around(bad), [1, 3], "{what}");
+        }
+        assert_eq!(keys_around(rest(2, &vec![wool(); 16])), [1, 2, 3]);
+    }
+
+    /// The index may list rows in another order than the body holds them; a
+    /// row ends where the next one on disk begins.
+    #[test]
+    fn index_order_need_not_be_body_order() {
+        let rows = [row(1, "", rest(1, &[wool()])), row(2, "", rest(2, &[metal(), metal()]))];
+        let (body, header) = table_legacy(&rows, 2, 2);
+        // u16 count, then 6 bytes per row.
+        let swapped = [&header[..2], &header[8..14], &header[2..8]].concat();
+        let got = parse_part_prefab_dye_texture_pallete_info_lossy(&body, &swapped);
+        assert_eq!(got.iter().map(|e| (e.key, e.subs.len())).collect::<Vec<_>>(), [(2, 2), (1, 1)]);
+
+        // An entry with another key, or an offset past the body, yields no row.
+        let mut wrong_key = header.clone();
+        wrong_key[2] = 9;
+        let got = parse_part_prefab_dye_texture_pallete_info_lossy(&body, &wrong_key);
+        assert_eq!(got.iter().map(|e| e.key).collect::<Vec<_>>(), [2]);
+        let mut past_the_end = header;
+        past_the_end[10..14].copy_from_slice(&(body.len() as u32 + 1).to_le_bytes());
+        let got = parse_part_prefab_dye_texture_pallete_info_lossy(&body, &past_the_end);
+        assert!(got.iter().all(|e| e.key != 2));
+    }
+
+    #[test]
+    fn an_index_shorter_than_its_count_is_refused() {
+        assert!(parse_palette_pabgh(&[]).is_none());
+        assert!(parse_palette_pabgh(&[1]).is_none());
+        assert!(parse_palette_pabgh(&[1, 0, 7, 0, 0, 0, 0]).is_none());
+        assert_eq!(parse_palette_pabgh(&[0, 0]).unwrap().len(), 0);
+        assert!(parse_part_prefab_dye_texture_pallete_info_lossy(&[1, 2, 3], &[1]).is_empty());
+    }
+}

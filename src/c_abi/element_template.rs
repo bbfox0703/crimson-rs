@@ -1056,3 +1056,610 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod synthetic_tests {
+    use super::*;
+    use super::super::{crimson_save_free, crimson_save_load_from_file};
+    use crate::test_synthetic::{
+        FieldSpec, Obj, TypeSpec, Val, body, field_index, obj, save_file, schema_bytes, u8v, u32s, u32v, u64v,
+    };
+    use std::ptr;
+
+    /// The schema an element is exported under.
+    const OLD: &[TypeSpec] = &[
+        ("ClanSaveData", &[("_key", "uint32_t", 0, 4), ("_members", "MemberSaveData", 6, 0)]),
+        (
+            "MemberSaveData",
+            &[
+                ("_key", "uint32_t", 0, 4),
+                ("_occupation", "uint8_t", 0, 1),
+                ("_name", "char", 1, 1),
+                ("_skills", "uint32_t", 3, 4),
+                ("_level", "LevelSaveData", 4, 8),
+                ("_mount", "ItemSaveData", 5, 8),
+                ("_equip", "ItemSaveData", 6, 0),
+                ("_empty", "uint32_t", 3, 4),
+                ("_hp", "uint64_t", 0, 8),
+            ],
+        ),
+        ("LevelSaveData", &[("_exp", "uint64_t", 0, 8), ("_gone", "uint32_t", 0, 4)]),
+        ("ItemSaveData", &[("_itemKey", "uint32_t", 0, 4)]),
+    ];
+
+    /// The schema it goes into: other class indices and field order, two
+    /// fields fewer, and a list, an array and an inline object more.
+    const NEW: &[TypeSpec] = &[
+        ("ItemSaveData", &[("_isNew", "bool", 0, 1), ("_itemKey", "uint32_t", 0, 4)]),
+        ("BagSaveData", &[("_count", "uint32_t", 0, 4), ("_best", "ItemSaveData", 4, 8), ("_keys", "uint32_t", 3, 4)]),
+        (
+            "MemberSaveData",
+            &[
+                ("_hp", "uint64_t", 0, 8),
+                ("_ships", "ItemSaveData", 6, 0),
+                ("_equip", "ItemSaveData", 6, 0),
+                ("_bag", "BagSaveData", 4, 8),
+                ("_name", "char", 1, 1),
+                ("_key", "uint32_t", 0, 4),
+                ("_notes", "uint32_t", 3, 4),
+                ("_empty", "uint32_t", 3, 4),
+                ("_skills", "uint32_t", 3, 4),
+                ("_mount", "ItemSaveData", 5, 8),
+                ("_level", "LevelSaveData", 4, 8),
+            ],
+        ),
+        ("LevelSaveData", &[("_exp", "uint64_t", 0, 8)]),
+        ("ClanSaveData", &[("_members", "MemberSaveData", 6, 0), ("_key", "uint32_t", 0, 4)]),
+    ];
+
+    fn item(key: u32) -> Obj {
+        obj("ItemSaveData", vec![("_itemKey", u32v(key))])
+    }
+
+    fn clan(members: Vec<Obj>) -> Obj {
+        obj("ClanSaveData", vec![("_key", u32v(1)), ("_members", Val::List(members))])
+    }
+
+    /// The fields the old and the new member class share, filled in.
+    fn shared_fields() -> Vec<(&'static str, Val)> {
+        vec![
+            ("_key", u32v(1234)),
+            ("_name", Val::Inline(4, b"Mira".to_vec())),
+            ("_skills", u32s(&[7, 8, 9])),
+            ("_mount", Val::Child(item(50))),
+            ("_equip", Val::List(vec![item(60), item(61)])),
+            ("_hp", u64v(5_000_000_000)),
+        ]
+    }
+
+    fn old_member() -> Obj {
+        let mut fields = shared_fields();
+        fields.push(("_occupation", u8v(3)));
+        let level = vec![("_exp", u64v(77)), ("_gone", u32v(1))];
+        fields.push(("_level", Val::Child(obj("LevelSaveData", level))));
+        obj("MemberSaveData", fields)
+    }
+
+    /// A member of the target save, whose bag shows which class `_bag` holds.
+    fn resident() -> Obj {
+        let bag = vec![("_count", u32v(2)), ("_best", Val::Child(item(70)))];
+        obj(
+            "MemberSaveData",
+            vec![
+                ("_key", u32v(9)),
+                ("_bag", Val::Child(obj("BagSaveData", bag))),
+                ("_level", Val::Child(obj("LevelSaveData", vec![]))),
+            ],
+        )
+    }
+
+    fn load(schema: &[TypeSpec], blocks: &[Obj]) -> *mut CrimsonSaveHandle {
+        load_raw(&body(schema, blocks))
+    }
+
+    fn load_raw(raw: &[u8]) -> *mut CrimsonSaveHandle {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), save_file(raw)).unwrap();
+        let path = std::ffi::CString::new(file.path().to_str().unwrap()).unwrap();
+        let mut h: *mut CrimsonSaveHandle = ptr::null_mut();
+        assert_eq!(unsafe { crimson_save_load_from_file(path.as_ptr(), &mut h) }, error::OK);
+        h
+    }
+
+    fn free(h: *mut CrimsonSaveHandle) {
+        unsafe { crimson_save_free(h) };
+    }
+
+    fn members_field(schema: &[TypeSpec]) -> u32 {
+        field_index(schema, "ClanSaveData", "_members") as u32
+    }
+
+    /// Export through both calls of the buffer pattern.
+    fn export(h: *mut CrimsonSaveHandle, path: &[CrimsonPathStep], field: u32, element: u32) -> Result<Vec<u8>, i32> {
+        let call = |buf: *mut u8, len: usize, need: &mut usize| unsafe {
+            crimson_save_export_element_template(h, 0, path.as_ptr(), path.len(), field, element, buf, len, need)
+        };
+        let mut need = 0;
+        match call(ptr::null_mut(), 0, &mut need) {
+            error::BUFFER_TOO_SMALL => {}
+            code => return Err(code),
+        }
+        let mut buf = vec![0; need];
+        // One byte short still reports the size.
+        let mut again = 0;
+        assert_eq!((call(buf.as_mut_ptr(), need - 1, &mut again), again), (error::BUFFER_TOO_SMALL, need));
+        assert_eq!(call(buf.as_mut_ptr(), need, &mut need), error::OK);
+        Ok(buf)
+    }
+
+    fn insert(h: *mut CrimsonSaveHandle, block: u32, field: u32, at: u32, template: &[u8]) -> (i32, u32) {
+        let mut dropped = u32::MAX;
+        let rc = unsafe {
+            crimson_save_list_insert_element_template(
+                h, block, ptr::null(), 0, field, at, template.as_ptr(), template.len(), &mut dropped,
+            )
+        };
+        (rc, dropped)
+    }
+
+    fn save_body(h: *mut CrimsonSaveHandle) -> Vec<u8> {
+        unsafe { (*h).save.body.clone() }
+    }
+
+    /// An element crosses into another schema by name: the resulting body is
+    /// byte for byte a save written under the new schema that holds the shared
+    /// fields, absence markers for the new array and list, and an empty bag of
+    /// the class the target's own members use.
+    #[test]
+    fn element_crosses_schemas_by_name() {
+        let src = load(OLD, &[clan(vec![old_member()])]);
+        let template = export(src, &[], members_field(OLD), 0).unwrap();
+        free(src);
+
+        let mut fields = shared_fields();
+        fields.push(("_level", Val::Child(obj("LevelSaveData", vec![("_exp", u64v(77))]))));
+        let empty_item = obj("ItemSaveData", vec![]);
+        fields.push(("_bag", Val::Child(obj("BagSaveData", vec![("_best", Val::Child(empty_item))]))));
+        let arrived = obj("MemberSaveData", fields);
+
+        for at in [0, 1] {
+            let dst = load(NEW, &[clan(vec![resident()])]);
+            // `_occupation`, and `_gone` in the nested level.
+            assert_eq!(insert(dst, 0, members_field(NEW), at, &template), (error::OK, 2));
+            let mut members = vec![resident()];
+            members.insert(at as usize, arrived.clone());
+            assert!(save_body(dst) == body(NEW, &[clan(members)]), "inserted at {at}");
+            assert_eq!(unsafe { (*dst).mutation_version }, 1);
+            free(dst);
+        }
+    }
+
+    /// Inserted back into its own save an element is an exact copy, also from
+    /// a list reached through a path.
+    #[test]
+    fn element_copies_within_one_save() {
+        let h = load(OLD, &[clan(vec![old_member()])]);
+        let template = export(h, &[], members_field(OLD), 0).unwrap();
+        assert_eq!(insert(h, 0, members_field(OLD), 1, &template), (error::OK, 0));
+        assert!(save_body(h) == body(OLD, &[clan(vec![old_member(), old_member()])]));
+
+        let path = [CrimsonPathStep { field_idx: members_field(OLD), element_idx: 1 }];
+        let equip = field_index(OLD, "MemberSaveData", "_equip") as u32;
+        let template = export(h, &path, equip, 1).unwrap();
+        // The dropped count is optional.
+        let rc = unsafe {
+            crimson_save_list_insert_element_template(
+                h, 0, path.as_ptr(), 1, equip, 0, template.as_ptr(), template.len(), ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, error::OK);
+        let mut grown = old_member();
+        let equipped = grown.fields.iter_mut().find(|f| f.0 == "_equip").unwrap();
+        equipped.1 = Val::List(vec![item(61), item(60), item(61)]);
+        assert!(save_body(h) == body(OLD, &[clan(vec![old_member(), grown])]));
+        free(h);
+    }
+
+    /// Give every object of `raw` its own wrapper reserved byte, sentinels and
+    /// payload reserved u32, the same for each run of `per_element` objects.
+    fn stamp(raw: &mut [u8], per_element: usize) {
+        let mut objects = 0;
+        let mut at = schema_bytes(OLD).len();
+        while at + 16 <= raw.len() {
+            if raw[at..at + 8] != [0xFF; 8] {
+                at += 1;
+                continue;
+            }
+            // `[reserved u8][sentinel][sentinel][offset u32][reserved u32]`
+            let n = (objects % per_element) as u8 + 1;
+            raw[at - 1] = n;
+            raw[at..at + 4].fill(0x10 + n);
+            raw[at + 4..at + 8].fill(0x20 + n);
+            raw[at + 12..at + 16].fill(0x30 + n);
+            objects += 1;
+            at += 16;
+        }
+        assert!(objects > 0 && objects % per_element == 0, "{objects} objects");
+    }
+
+    /// The bytes no field explains, in the element's own wrapper and in those
+    /// nested in it, travel with the element, each in its place.
+    #[test]
+    fn wrapper_bytes_travel_with_the_element() {
+        // The member, its level, its mount and two equipped items.
+        const OBJECTS: usize = 5;
+        let stamped = |members: Vec<Obj>| {
+            let mut raw = body(OLD, &[clan(members)]);
+            stamp(&mut raw, OBJECTS);
+            raw
+        };
+        let h = load_raw(&stamped(vec![old_member()]));
+        let template = export(h, &[], members_field(OLD), 0).unwrap();
+        assert_eq!(insert(h, 0, members_field(OLD), 1, &template), (error::OK, 0));
+        assert!(save_body(h) == stamped(vec![old_member(), old_member()]));
+        free(h);
+    }
+
+    /// The wire bytes are the documented v1 layout.
+    #[test]
+    fn template_bytes_follow_the_wire_format() {
+        let schema: &[TypeSpec] = &[
+            ("Root", &[("_l", "E", 7, 0)]),
+            (
+                "E",
+                &[
+                    ("_a", "uint16_t", 0, 2),
+                    ("_b", "char", 1, 1),
+                    ("_c", "uint32_t", 3, 4),
+                    ("_d", "K", 5, 8),
+                    ("_e", "K", 6, 0),
+                    ("_f", "uint8_t", 0, 1),
+                ],
+            ),
+            ("K", &[("_k", "uint8_t", 0, 1)]),
+        ];
+        let kid = |k| obj("K", vec![("_k", u8v(k))]);
+        let element = obj(
+            "E",
+            vec![
+                ("_a", Val::Raw(vec![0x11, 0x22])),
+                ("_b", Val::Inline(2, b"hi".to_vec())),
+                ("_c", u32s(&[6])),
+                ("_d", Val::Child(kid(1))),
+                ("_e", Val::List(vec![kid(2)])),
+            ],
+        );
+        let h = load(schema, &[obj("Root", vec![("_l", Val::List(vec![element]))])]);
+        let head = |class: u8, fields: u8| {
+            // Name, reserved u32, wrapper byte, two sentinels, field count.
+            [&[1, 0, class, 0, 0, 0, 0, 0][..], &[0xFF; 8], &[fields, 0]].concat()
+        };
+        let kid = |k: u8| [&head(b'K', 1)[..], &[2, 0, b'_', b'k', 0, 1, 0, k]].concat();
+        let expected = [
+            &b"CRET\x01"[..],
+            &head(b'E', 5),
+            &[2, 0, b'_', b'a', 0, 2, 0, 0x11, 0x22],
+            &[2, 0, b'_', b'b', 1, 1, 0, 2, 0, 0, 0, b'h', b'i'],
+            &[2, 0, b'_', b'c', 2, 4, 0, 1, 0, 0, 0, 6, 0, 0, 0],
+            &[2, 0, b'_', b'd', 3, 5, 1, 1],
+            &kid(1),
+            &[2, 0, b'_', b'e', 4, 6, 18, 0, 1, 0, 0],
+            &[0; 14],
+            &[1, 0, 0, 0],
+            &kid(2),
+        ]
+        .concat();
+        assert_eq!(export(h, &[], 0, 0).unwrap(), expected);
+        assert_eq!(encode_template(&decode_template(&expected).unwrap()).unwrap(), expected);
+        // Cut anywhere, it is malformed.
+        for len in 0..expected.len() {
+            assert_eq!(decode_template(&expected[..len]), Err(error::BODY_PARSE), "{len} bytes");
+        }
+        // An unknown version, field kind, or a name that is not UTF-8.
+        for (at, value) in [(4, 2), (5 + 18 + 4, 5), (5 + 2, 0xFF)] {
+            let mut bad = expected.clone();
+            bad[at] = value;
+            assert_eq!(decode_template(&bad), Err(error::BODY_PARSE), "byte {at}");
+        }
+        free(h);
+    }
+
+    /// Bad pointers, indices and field kinds each have their own code on
+    /// export.
+    #[test]
+    fn export_refuses_bad_targets() {
+        let h = load(OLD, &[clan(vec![old_member()])]);
+        let members = members_field(OLD);
+        assert_eq!(export(h, &[], members, 1), Err(error::OUT_OF_RANGE));
+        assert_eq!(export(h, &[], 2, 0), Err(error::OUT_OF_RANGE));
+        assert_eq!(export(h, &[], 0, 0), Err(error::NOT_OBJECT_LIST));
+        let into_scalar = [CrimsonPathStep { field_idx: 0, element_idx: 0 }];
+        assert_eq!(export(h, &into_scalar, 0, 0), Err(error::NOT_NAVIGABLE));
+
+        let mut need = 0;
+        let call = |h: *const CrimsonSaveHandle, path_len, buf_len, need: *mut usize| unsafe {
+            crimson_save_export_element_template(h, 0, ptr::null(), path_len, members, 0, ptr::null_mut(), buf_len, need)
+        };
+        assert_eq!(call(ptr::null(), 0, 0, &mut need), error::NULL_ARG);
+        assert_eq!(call(h, 1, 0, &mut need), error::NULL_ARG);
+        assert_eq!(call(h, 0, 1, &mut need), error::NULL_ARG);
+        assert_eq!(call(h, 0, 0, ptr::null_mut()), error::NULL_ARG);
+        assert_eq!(need, 0);
+
+        // An element with bytes no field explains.
+        let save = unsafe { &mut *h };
+        let FieldValue::ObjectList { elements, .. } = &mut save.blocks[0].fields[members as usize].value else {
+            panic!("no members")
+        };
+        elements[0].trailing_pad = vec![1];
+        assert_eq!(export(h, &[], members, 0), Err(error::BODY_PARSE));
+        free(h);
+    }
+
+    /// Every refused insert reports its own code and leaves the save as it
+    /// was.
+    #[test]
+    fn refused_inserts_leave_the_save_untouched() {
+        let src = load(OLD, &[clan(vec![old_member()])]);
+        let member = export(src, &[], members_field(OLD), 0).unwrap();
+        let path = [CrimsonPathStep { field_idx: members_field(OLD), element_idx: 0 }];
+        let equip = field_index(OLD, "MemberSaveData", "_equip") as u32;
+        let an_item = export(src, &path, equip, 0).unwrap();
+        free(src);
+
+        // The new schema with one shared field retyped, or one class gone.
+        let mut retyped: Vec<FieldSpec> = NEW[2].1.to_vec();
+        retyped[0] = ("_hp", "uint32_t", 0, 4);
+        let mut narrow = NEW.to_vec();
+        narrow[2] = ("MemberSaveData", &retyped);
+        let mut gone = NEW.to_vec();
+        gone[3].0 = "RankSaveData";
+        let rank_resident = {
+            let mut m = resident();
+            m.fields.last_mut().unwrap().1 = Val::Child(obj("RankSaveData", vec![]));
+            m
+        };
+
+        let members = members_field(NEW);
+        let full = || clan(vec![resident()]);
+        // (schema, block, block index, field, position, template, code)
+        type Case<'a> = (&'a [TypeSpec<'a>], Obj, u32, u32, u32, &'a [u8], i32);
+        let cases: [Case; 9] = [
+            (NEW, full(), 0, members, 0, &member[..member.len() - 1], error::BODY_PARSE),
+            (NEW, full(), 0, members, 2, &member, error::OUT_OF_RANGE),
+            (NEW, full(), 1, members, 0, &member, error::OUT_OF_RANGE),
+            (NEW, full(), 0, 9, 0, &member, error::OUT_OF_RANGE),
+            (NEW, full(), 0, 1, 0, &member, error::NOT_OBJECT_LIST),
+            (NEW, full(), 0, members, 0, &an_item, error::ELEMENT_CLASS_MISMATCH),
+            (&narrow, full(), 0, members, 0, &member, error::TEMPLATE_MISMATCH),
+            (&gone, clan(vec![rank_resident]), 0, members, 0, &member, error::TRANSPLANT_TYPE_MISSING),
+            // No resident shows which class `_bag` holds.
+            (NEW, clan(vec![]), 0, members, 0, &member, error::TEMPLATE_MISMATCH),
+        ];
+        for (i, (schema, block, block_idx, field, at, template, code)) in cases.into_iter().enumerate() {
+            let h = load(schema, &[block]);
+            let before = save_body(h);
+            assert_eq!(insert(h, block_idx, field, at, template), (code, u32::MAX), "case {i}");
+            assert!(save_body(h) == before, "case {i}");
+            let elements = |b: &ObjectBlock| match &b.fields[members as usize].value {
+                FieldValue::ObjectList { elements, .. } => elements.len(),
+                other => panic!("{other:?}"),
+            };
+            let s = unsafe { &*h };
+            assert_eq!(s.mutation_version, 0, "case {i}");
+            assert_eq!(elements(&s.blocks[0]), if i == 8 { 0 } else { 1 }, "case {i}");
+            free(h);
+        }
+
+        let h = load(NEW, &[full()]);
+        let call = |h, path_len, template: *const u8| unsafe {
+            crimson_save_list_insert_element_template(h, 0, ptr::null(), path_len, members, 0, template, 4, ptr::null_mut())
+        };
+        assert_eq!(call(ptr::null_mut(), 0, member.as_ptr()), error::NULL_ARG);
+        assert_eq!(call(h, 0, ptr::null()), error::NULL_ARG);
+        assert_eq!(call(h, 1, member.as_ptr()), error::NULL_ARG);
+        free(h);
+    }
+
+    /// A list the decoder read only part of is not rewritten from that part.
+    #[test]
+    fn insert_into_a_partially_decoded_list_is_refused() {
+        let schema: &[TypeSpec] =
+            &[("ClanSaveData", &[("_items", "ItemSaveData", 6, 0)]), ("ItemSaveData", &[("_itemKey", "uint32_t", 0, 4)])];
+        let h = load(schema, &[obj("ClanSaveData", vec![("_items", Val::List(vec![item(1)]))])]);
+        let template = export(h, &[], 0, 0).unwrap();
+        free(h);
+        // A count of three, with nothing after the header.
+        let header = [&[0, 3, 0, 0][..], &[0; 14]].concat();
+        let h = load(schema, &[obj("ClanSaveData", vec![("_items", Val::Verbatim(header))])]);
+        let before = save_body(h);
+        assert_eq!(insert(h, 0, 0, 0, &template).0, error::LIST_PARTIALLY_DECODED);
+        assert!(save_body(h) == before);
+        free(h);
+    }
+
+    /// An element whose values cannot be trusted is not exported.
+    #[test]
+    fn untrusted_elements_are_not_exported() {
+        let raw = body(OLD, &[clan(vec![old_member()])]);
+        let blocks = crate::save::Body::parse(&raw).unwrap().decode_blocks(&raw);
+        let FieldValue::ObjectList { elements, .. } = &blocks[0].fields[1].value else { panic!("no members") };
+        let good = &elements[0];
+        assert!(template_from_block(good, 0).is_ok());
+        let FieldValue::ObjectList { elements: equipped, .. } = &good.fields[6].value else { panic!("no equipment") };
+        assert!(template_from_block(&equipped[0], MAX_DEPTH).is_ok());
+        assert_eq!(template_from_block(&equipped[0], MAX_DEPTH + 1), Err(error::BODY_PARSE), "too deep");
+        let index = |name| field_index(OLD, "MemberSaveData", name);
+
+        type Edit<'a> = Box<dyn Fn(&mut ObjectBlock) + 'a>;
+        let edits: Vec<(&str, Edit)> = vec![
+            ("leftover pad", Box::new(|b| b.trailing_pad = vec![1])),
+            ("undecoded bytes", Box::new(|b| b.undecoded_ranges = vec![(1, 2)])),
+            ("no wrapper", Box::new(|b| b.locator_wrapper = None)),
+            ("placeholder", Box::new(|b| {
+                b.mask_bytes.clear();
+                b.fields.clear();
+            })),
+            ("absent array without its marker", Box::new(|b| b.fields[index("_empty")].absent_marker = false)),
+            ("present field not placed", Box::new(|b| {
+                b.fields[index("_hp")].kind = FieldKind::Unknown;
+                b.fields[index("_hp")].value = FieldValue::None;
+            })),
+            ("child away from its wrapper", Box::new(|b| match &mut b.fields[index("_level")].value {
+                FieldValue::Locator { inline_child, .. } => *inline_child = false,
+                other => panic!("{other:?}"),
+            })),
+            ("untrusted child", Box::new(|b| match &mut b.fields[index("_level")].value {
+                FieldValue::Locator { child: Some(c), .. } => c.trailing_pad = vec![1],
+                other => panic!("{other:?}"),
+            })),
+            ("untrusted list element", Box::new(|b| match &mut b.fields[index("_equip")].value {
+                FieldValue::ObjectList { elements, .. } => elements[1].trailing_pad = vec![1],
+                other => panic!("{other:?}"),
+            })),
+            ("list header of another shape", Box::new(|b| match &mut b.fields[index("_equip")].value {
+                FieldValue::ObjectList { header_bytes, .. } => header_bytes[0] = 1,
+                other => panic!("{other:?}"),
+            })),
+        ];
+        for (what, edit) in edits {
+            let mut bad = good.clone();
+            edit(&mut bad);
+            assert_eq!(template_from_block(&bad, 0), Err(error::BODY_PARSE), "{what}");
+        }
+    }
+
+    fn scalar_def(name: &str, meta_kind: u16, meta_size: u16) -> FieldDef {
+        FieldDef {
+            name: name.into(),
+            type_name: "uint32_t".into(),
+            meta_kind,
+            meta_size,
+            meta_aux: 0,
+            start_offset: 0,
+            end_offset: 0,
+        }
+    }
+
+    fn class(index: u32, name: &str, fields: Vec<FieldDef>) -> TypeDef {
+        TypeDef { index, name: name.into(), fields, start_offset: 0, end_offset: 0 }
+    }
+
+    fn template(class_name: &str, fields: Vec<(&str, TValue)>) -> TObject {
+        TObject {
+            class_name: class_name.into(),
+            reserved_u32: 0,
+            wrapper_reserved: 0,
+            sentinel1: GAME_SENTINEL,
+            sentinel2: GAME_SENTINEL,
+            fields: fields.into_iter().map(|(n, value)| TField { name: n.into(), value }).collect(),
+        }
+    }
+
+    /// Each kind of value goes only into a field of the same kind and element
+    /// size; a list also needs the engine's own header shape.
+    #[test]
+    fn value_goes_only_into_a_field_of_its_kind_and_size() {
+        let list = |meta_kind, header: Vec<u8>| TValue::List { meta_kind, header, elements: vec![] };
+        let locator = |meta_kind| TValue::Locator { meta_kind, prefix: vec![], child: template("C", vec![]) };
+        let inline = || TValue::Inline { elem_size: 2, count: 1, bytes: vec![1, 2] };
+        let array = || TValue::Array { elem_size: 2, count: 1, bytes: vec![1, 2] };
+        let mut tagged = vec![0; 18];
+        tagged[0] = 1;
+        let cases = [
+            (inline(), (1, 2), true),
+            (inline(), (1, 1), false),
+            (inline(), (3, 2), false),
+            (array(), (3, 2), true),
+            (array(), (3, 4), false),
+            (array(), (1, 2), false),
+            (locator(5), (5, 8), true),
+            (locator(5), (4, 8), false),
+            (locator(5), (6, 8), false),
+            (list(6, vec![0; 18]), (6, 0), true),
+            (list(6, vec![0; 18]), (7, 0), false),
+            (list(6, vec![0; 18]), (5, 0), false),
+            (list(6, vec![0; 19]), (6, 0), false),
+            (list(6, tagged), (6, 0), false),
+        ];
+        for (i, (value, (kind, size), fits)) in cases.into_iter().enumerate() {
+            let types = [class(0, "C", vec![scalar_def("_other", 0, 4), scalar_def("_x", kind, size)])];
+            // The child class of a locator has the same field, absent there.
+            let mut b = Builder::new(&types, &[]);
+            match b.build(&template("C", vec![("_x", value)]), 0) {
+                Ok(block) => {
+                    assert!(fits, "case {i}");
+                    assert_eq!(block.mask_bytes, [0b10], "case {i}");
+                    assert!(block.fields[1].present && !block.fields[0].present, "case {i}");
+                }
+                Err(code) => assert_eq!((code, fits), (error::TEMPLATE_MISMATCH, false), "case {i}"),
+            }
+        }
+    }
+
+    /// A class the target lacks is refused wherever it is nested.
+    #[test]
+    fn missing_nested_class_is_refused() {
+        let types = [class(0, "C", vec![scalar_def("_child", 5, 8), scalar_def("_list", 6, 0)])];
+        let gone = || template("Gone", vec![]);
+        for (name, value) in [
+            ("_child", TValue::Locator { meta_kind: 5, prefix: vec![1], child: gone() }),
+            ("_list", TValue::List { meta_kind: 6, header: vec![0; 18], elements: vec![template("C", vec![]), gone()] }),
+        ] {
+            let built = Builder::new(&types, &[]).build(&template("C", vec![(name, value)]), 0);
+            assert_eq!(built.unwrap_err(), error::TRANSPLANT_TYPE_MISSING, "{name}");
+        }
+    }
+
+    /// Nesting past the bound is refused by the reader and the builder, and so
+    /// is a class whose learned inline object is of its own class.
+    #[test]
+    fn nesting_past_the_bound_is_refused() {
+        let nested = |depth: usize| {
+            (0..depth).fold(template("C", vec![]), |child, _| {
+                template("C", vec![("_next", TValue::Locator { meta_kind: 5, prefix: vec![1], child })])
+            })
+        };
+        let types = [class(0, "C", vec![scalar_def("_next", 5, 8)])];
+        let deepest = nested(MAX_DEPTH);
+        assert_eq!(decode_template(&encode_template(&deepest).unwrap()).unwrap(), deepest);
+        assert!(Builder::new(&types, &[]).build(&deepest, 0).is_ok());
+        let too_deep = nested(MAX_DEPTH + 1);
+        assert_eq!(decode_template(&encode_template(&too_deep).unwrap()), Err(error::BODY_PARSE));
+        assert_eq!(Builder::new(&types, &[]).build(&too_deep, 0).unwrap_err(), error::BODY_PARSE);
+
+        let types = [class(0, "C", vec![scalar_def("_next", 4, 8)])];
+        let mut b = Builder::new(&types, &[]);
+        b.locator_classes.insert(("C".into(), "_next".into()), "C".into());
+        assert_eq!(b.build(&template("C", vec![]), 0).unwrap_err(), error::BODY_PARSE);
+    }
+
+    /// What the wire format or the presence mask cannot hold is out of range,
+    /// never truncated.
+    #[test]
+    fn oversized_parts_are_out_of_range() {
+        let limit = u16::MAX as usize;
+        let name = |len: usize| "n".repeat(len);
+        assert!(encode_template(&template(&name(limit), vec![])).is_ok());
+        for bad in [
+            template(&name(limit + 1), vec![]),
+            template("C", vec![("_x", TValue::Scalar(vec![0; limit + 1]))]),
+            template("C", vec![("_x", TValue::Locator {
+                meta_kind: 5,
+                prefix: vec![0; 256],
+                child: template("C", vec![]),
+            })]),
+            template("C", vec![("_x", TValue::List { meta_kind: 6, header: vec![0; 256], elements: vec![] })]),
+            template("C", vec![("_x", TValue::Scalar(vec![])); limit + 1]),
+        ] {
+            assert_eq!(encode_template(&bad), Err(error::OUT_OF_RANGE));
+        }
+
+        // Sixteen mask bytes are the most a wrapper can state.
+        for (fields, fits) in [(128, true), (129, false)] {
+            let types = [class(0, "C", (0..fields).map(|i| scalar_def(&format!("_{i}"), 0, 4)).collect())];
+            let built = Builder::new(&types, &[]).build(&template("C", vec![]), 0);
+            assert_eq!(built.map(|b| b.mask_byte_count).map_err(|e| e == error::OUT_OF_RANGE), if fits { Ok(16) } else { Err(true) });
+        }
+    }
+}

@@ -790,3 +790,467 @@ mod pad_tests {
         assert!(body.write(&save.body, &blocks).is_ok());
     }
 }
+
+#[cfg(test)]
+mod synthetic_tests {
+    use super::*;
+    use crate::test_synthetic::{
+        Obj, TypeSpec, Val, body, field_index, obj, schema_bytes, u8v, u16v, u32s, u32v, u64v,
+    };
+
+    const SCHEMA: &[TypeSpec] = &[
+        (
+            "RootSaveData",
+            &[
+                ("_id", "uint32_t", 0, 4),
+                ("_text", "char", 1, 1),
+                ("_keys", "uint32_t", 3, 4),
+                ("_child", "ItemSaveData", 5, 8),
+                ("_items", "ItemSaveData", 6, 0),
+                ("_absent", "uint32_t", 3, 4),
+                ("_tail", "uint16_t", 0, 2),
+            ],
+        ),
+        ("ItemSaveData", &[("_itemKey", "uint32_t", 0, 4), ("_keys", "uint32_t", 3, 4)]),
+    ];
+
+    fn item(key: u32) -> Obj {
+        obj("ItemSaveData", vec![("_itemKey", u32v(key))])
+    }
+
+    fn root(keys: &[u32], items: &[u32]) -> Obj {
+        obj(
+            "RootSaveData",
+            vec![
+                ("_id", u32v(1)),
+                ("_text", Val::Inline(3, b"abc".to_vec())),
+                ("_keys", u32s(keys)),
+                ("_child", Val::Child(item(5))),
+                ("_items", Val::List(items.iter().map(|&k| item(k)).collect())),
+                ("_tail", u16v(0x77)),
+            ],
+        )
+    }
+
+    fn decoded(raw: &[u8]) -> (Body, Vec<ObjectBlock>) {
+        let parsed = Body::parse(raw).unwrap();
+        let blocks = parsed.decode_blocks(raw);
+        (parsed, blocks)
+    }
+
+    fn at(name: &str) -> usize {
+        field_index(SCHEMA, "RootSaveData", name)
+    }
+
+    /// Growing one block rewrites everything that depends on position: the
+    /// block sizes, the later blocks' offsets, `stream_size`, and every
+    /// wrapper's absolute payload offset. The result is what the format says
+    /// a save holding the edited values looks like.
+    #[test]
+    fn growing_a_block_relocates_everything_after_it() {
+        let raw = body(SCHEMA, &[root(&[1, 2], &[10, 11]), root(&[3], &[12]), item(99)]);
+        let (parsed, mut blocks) = decoded(&raw);
+
+        let FieldValue::DynamicArray { count, bytes, header_bytes, .. } = &mut blocks[0].fields[at("_keys")].value
+        else {
+            panic!("_keys is not an array")
+        };
+        *count = 3;
+        header_bytes[1] = 3;
+        bytes.extend(7u32.to_le_bytes());
+        let expected = body(SCHEMA, &[root(&[1, 2, 7], &[10, 11]), root(&[3], &[12]), item(99)]);
+        assert_eq!(expected.len(), raw.len() + 4);
+        assert_eq!(parsed.write(&raw, &blocks).unwrap(), expected);
+
+        // Dropping an element shrinks the block the same way.
+        let (_, mut blocks) = decoded(&raw);
+        let FieldValue::ObjectList { count, header_bytes, elements, .. } = &mut blocks[0].fields[at("_items")].value
+        else {
+            panic!("_items is not a list")
+        };
+        *count = 1;
+        header_bytes[1] = 1;
+        elements.remove(0);
+        let expected = body(SCHEMA, &[root(&[1, 2], &[11]), root(&[3], &[12]), item(99)]);
+        assert_eq!(parsed.write(&raw, &blocks).unwrap(), expected);
+    }
+
+    /// The TOC fields the encoder does not own come back unchanged.
+    #[test]
+    fn toc_sentinels_are_preserved() {
+        let mut raw = body(SCHEMA, &[item(1), item(2)]);
+        let toc = schema_bytes(SCHEMA).len();
+        for (offset, value) in [(0, 0xA1u32), (12 + 4, 0xB2), (12 + 8, 0xC3), (32 + 4, 0xD4), (32 + 8, 0xE5)] {
+            raw[toc + offset..toc + offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let (parsed, blocks) = decoded(&raw);
+        assert_eq!(parsed.write(&raw, &blocks).unwrap(), raw);
+    }
+
+    /// Every scalar type decodes to its own variant and is written back as the
+    /// same little-endian bytes.
+    #[test]
+    fn every_scalar_type_round_trips() {
+        let schema: &[TypeSpec] = &[(
+            "RootSaveData",
+            &[
+                ("_bool", "bool", 0, 1),
+                ("_u8", "uint8_t", 0, 1),
+                ("_u16", "uint16_t", 0, 2),
+                ("_u32", "ItemKey", 0, 4),
+                ("_u64", "uint64_t", 2, 8),
+                ("_i8", "int8_t", 0, 1),
+                ("_i16", "int16_t", 0, 2),
+                ("_i32", "int32_t", 0, 4),
+                ("_i64", "int64_t", 0, 8),
+                ("_f32", "float", 0, 4),
+                ("_f64", "float", 0, 8),
+                ("_v3", "float3", 0, 12),
+                ("_v4", "quaternion", 0, 16),
+                ("_uuid", "uint4", 0, 16),
+                ("_odd", "Transform", 0, 5),
+            ],
+        )];
+        let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let bytes: Vec<(&str, Vec<u8>)> = vec![
+            ("_bool", vec![0xFF]),
+            ("_u8", vec![0x80]),
+            ("_u16", vec![0x01, 0x80]),
+            ("_u32", vec![1, 0, 0, 0x80]),
+            ("_u64", vec![1, 0, 0, 0, 0, 0, 0, 0x80]),
+            ("_i8", vec![0xFE]),
+            ("_i16", vec![0xFE, 0xFF]),
+            ("_i32", vec![0xFE, 0xFF, 0xFF, 0xFF]),
+            ("_i64", vec![0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+            ("_f32", 1.5f32.to_le_bytes().to_vec()),
+            ("_f64", (-2.5f64).to_le_bytes().to_vec()),
+            ("_v3", floats(&[1.0, -2.0, 3.0])),
+            ("_v4", floats(&[0.0, 1.0, 0.5, -1.0])),
+            ("_uuid", (1..=16).collect()),
+            ("_odd", vec![9, 8, 7, 6, 5]),
+        ];
+        let raw =
+            body(schema, &[obj("RootSaveData", bytes.iter().map(|(n, b)| (*n, Val::Raw(b.clone()))).collect())]);
+        let (parsed, blocks) = decoded(&raw);
+        let scalars: Vec<&ScalarValue> = blocks[0]
+            .fields
+            .iter()
+            .map(|f| match &f.value {
+                FieldValue::Scalar(v) => v,
+                other => panic!("{}: {other:?}", f.name),
+            })
+            .collect();
+        assert!(matches!(
+            scalars[..],
+            [
+                ScalarValue::Bool(0xFF),
+                ScalarValue::U8(0x80),
+                ScalarValue::U16(0x8001),
+                ScalarValue::U32(0x8000_0001),
+                ScalarValue::U64(0x8000_0000_0000_0001),
+                ScalarValue::I8(-2),
+                ScalarValue::I16(-2),
+                ScalarValue::I32(-2),
+                ScalarValue::I64(-2),
+                ScalarValue::F32(1.5),
+                ScalarValue::F64(-2.5),
+                ScalarValue::F32x3([1.0, -2.0, 3.0]),
+                ScalarValue::F32x4([0.0, 1.0, 0.5, -1.0]),
+                ScalarValue::U32x4([0x0403_0201, 0x0807_0605, 0x0C0B_0A09, 0x100F_0E0D]),
+                ScalarValue::Bytes(_),
+            ]
+        ), "{scalars:?}");
+        for (v, (name, expected)) in scalars.iter().zip(&bytes) {
+            let mut out = Vec::new();
+            encode_scalar(&mut out, v, expected.len());
+            assert_eq!(&out, expected, "{name}");
+        }
+        assert_eq!(parsed.write(&raw, &blocks).unwrap(), raw);
+    }
+
+    /// A body with one scalar block in front of a block whose array is followed
+    /// by `pad`, and the pad's offset within the second block.
+    const PADDED: &[TypeSpec] = &[
+        ("HeadSaveData", &[("_keys", "uint32_t", 3, 4)]),
+        ("PadSaveData", &[("_scalar", "uint32_t", 0, 4), ("_arr", "uint32_t", 3, 4), ("_tail", "uint32_t", 0, 4)]),
+    ];
+
+    fn padded(scalar: u32, pad: &[u8]) -> Vec<u8> {
+        let arr = [&[2, 1, 0, 0, 0][..], &5u32.to_le_bytes(), pad].concat();
+        body(
+            PADDED,
+            &[
+                obj("HeadSaveData", vec![("_keys", u32s(&[1]))]),
+                obj(
+                    "PadSaveData",
+                    vec![("_scalar", u32v(scalar)), ("_arr", Val::Verbatim(arr)), ("_tail", u32v(3))],
+                ),
+            ],
+        )
+    }
+
+    /// When a block moves, a u32 in its pad that points right past itself is a
+    /// wrapper offset the decoder did not see, and moves along. A scalar that
+    /// happens to hold such a value is content, and stays.
+    #[test]
+    fn moving_a_block_relocates_self_references_in_its_pad_only() {
+        let offset = decoded(&padded(0, &[0; 7])).1[1].data_offset;
+        // Within the block: mask (2 + 1), reserved (4), then `_scalar`.
+        let scalar = offset + 7 + 4;
+        // `_scalar` (4), `_arr` (9), then two pad bytes ahead of the u32.
+        let hidden_at = offset + 7 + 4 + 9 + 2;
+        let pad = |shift: u32| [&[0xEE; 2][..], &(hidden_at + shift + 4).to_le_bytes(), &[0xEE]].concat();
+        let raw = padded(scalar, &pad(0));
+        let (parsed, mut blocks) = decoded(&raw);
+        assert_eq!(blocks[1].trailing_pad, pad(0));
+        assert_eq!(parsed.write(&raw, &blocks).unwrap(), raw, "nothing moves, nothing changes");
+
+        // Eight more bytes in the first block.
+        let FieldValue::DynamicArray { count, bytes, header_bytes, .. } = &mut blocks[0].fields[0].value else {
+            panic!("_keys is not an array")
+        };
+        *count = 3;
+        header_bytes[1] = 3;
+        bytes.extend([0; 8]);
+        let out = parsed.write(&raw, &blocks).unwrap();
+        let (_, moved) = decoded(&out);
+        assert_eq!(moved[1].data_offset, offset + 8);
+        assert_eq!(moved[1].trailing_pad, pad(8));
+        assert!(matches!(moved[1].fields[0].value, FieldValue::Scalar(ScalarValue::U32(v)) if v == scalar));
+    }
+
+    /// The bytes ahead of a kind-5 wrapper and the pad inside a child payload
+    /// are pad too: a self-reference that fills either one moves with the block.
+    #[test]
+    fn moving_a_block_relocates_self_references_in_nested_pad() {
+        // Short names keep every offset below 256: the prefix scan would take
+        // a larger one for a mask byte count.
+        let schema: &[TypeSpec] = &[
+            ("A", &[("k", "u", 3, 4)]),
+            ("B", &[("c", "L", 5, 8)]),
+            ("L", &[("v", "u", 3, 4)]),
+        ];
+        // `[u32 0][array of one][self-reference][u32 size]`, behind a wrapper
+        // (18) that itself sits behind a self-reference (4).
+        let build = |head: &[u32], shift: u32| {
+            let toc_end = schema_bytes(schema).len() + 12 + 2 * 20;
+            // Mask (2 + 1) and reserved (4) of each block, then the array.
+            let field = (toc_end + 7 + 5 + 4 + 7) as u32 + shift;
+            let wrapper_end = field + 4 + 18;
+            let hidden = wrapper_end + 4 + 9;
+            let mut b = (field + 4).to_le_bytes().to_vec();
+            b.extend([1, 0, 1, 2, 0, 0]);
+            b.extend([0xFF; 8]);
+            b.extend(wrapper_end.to_le_bytes());
+            b.extend([0, 0, 0, 0, 2, 1, 0, 0, 0, 5, 5, 5, 5]);
+            b.extend((hidden + 4).to_le_bytes());
+            b.extend(17u32.to_le_bytes());
+            body(schema, &[obj("A", vec![("k", u32s(head))]), obj("B", vec![("c", Val::Verbatim(b))])])
+        };
+        let raw = build(&[1], 0);
+        let (parsed, mut blocks) = decoded(&raw);
+        let FieldValue::Locator { wrapper_prefix, child: Some(child), .. } = &blocks[1].fields[0].value else {
+            panic!("{:?}", blocks[1].fields[0].value)
+        };
+        assert_eq!((wrapper_prefix.len(), child.trailing_pad.len()), (4, 4));
+
+        let FieldValue::DynamicArray { count, bytes, header_bytes, .. } = &mut blocks[0].fields[0].value else {
+            panic!("k is not an array")
+        };
+        *count = 3;
+        header_bytes[1] = 3;
+        bytes.extend([2, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(parsed.write(&raw, &blocks).unwrap(), build(&[1, 2, 3], 8));
+    }
+
+    /// A block whose own length changed while it carries pad is refused: an
+    /// offset hidden in the pad cannot be followed. The same edit without pad
+    /// goes through, and so does an unedited block with pad.
+    #[test]
+    fn length_change_next_to_pad_is_refused() {
+        let grow = |block: &mut ObjectBlock| {
+            let FieldValue::DynamicArray { count, bytes, header_bytes, .. } = &mut block.fields[1].value else {
+                panic!("_arr is not an array")
+            };
+            *count = 2;
+            header_bytes[1] = 2;
+            bytes.extend(6u32.to_le_bytes());
+        };
+        let raw = padded(0, &[0xEE; 3]);
+        let (parsed, mut blocks) = decoded(&raw);
+        assert_eq!(parsed.write(&raw, &blocks).unwrap(), raw);
+        grow(&mut blocks[1]);
+        let err = parsed.write(&raw, &blocks).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("block 1 (PadSaveData) changed length and carries pad"), "{err}");
+
+        let raw = padded(0, &[]);
+        let (parsed, mut blocks) = decoded(&raw);
+        grow(&mut blocks[1]);
+        assert_eq!(parsed.write(&raw, &blocks).unwrap().len(), raw.len() + 4);
+    }
+
+    /// Pad counts wherever it is nested: in a locator child, in a list
+    /// element, or as an unusual wrapper prefix. The `0x01` prefix the game
+    /// writes does not.
+    #[test]
+    fn nested_pad_refuses_a_length_change_too() {
+        let raw = body(SCHEMA, &[root(&[1], &[10])]);
+        let (parsed, clean) = decoded(&raw);
+        let shorten = |blocks: &mut Vec<ObjectBlock>| {
+            let FieldValue::InlineBytes { count, bytes } = &mut blocks[0].fields[at("_text")].value else {
+                panic!("_text is not inline bytes")
+            };
+            *count = 1;
+            bytes.truncate(1);
+        };
+        let mut blocks = clean.clone();
+        shorten(&mut blocks);
+        assert_eq!(parsed.write(&raw, &blocks).unwrap().len(), raw.len() - 2);
+
+        type Edit = fn(&mut ObjectBlock);
+        let edits: [Edit; 3] = [
+            |b| match &mut b.fields[at("_child")].value {
+                FieldValue::Locator { child: Some(c), .. } => c.trailing_pad = vec![1],
+                other => panic!("{other:?}"),
+            },
+            |b| match &mut b.fields[at("_items")].value {
+                FieldValue::ObjectList { elements, .. } => elements[0].trailing_pad = vec![1],
+                other => panic!("{other:?}"),
+            },
+            |b| match &mut b.fields[at("_child")].value {
+                FieldValue::Locator { wrapper_prefix, .. } => *wrapper_prefix = vec![0; 4],
+                other => panic!("{other:?}"),
+            },
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut blocks = clean.clone();
+            shorten(&mut blocks);
+            edit(&mut blocks[0]);
+            let err = parsed.write(&raw, &blocks).unwrap_err().to_string();
+            assert!(err.contains("carries pad"), "edit {i}: {err}");
+        }
+    }
+
+    /// Inputs that do not belong to the parsed body are refused up front.
+    #[test]
+    fn mismatched_inputs_are_refused() {
+        let raw = body(SCHEMA, &[item(1), item(2)]);
+        let (parsed, blocks) = decoded(&raw);
+        let schema_end = schema_bytes(SCHEMA).len();
+        assert_eq!(parsed.schema.schema_end, schema_end);
+
+        let err = parsed.write(&raw[..schema_end - 1], &blocks).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(&format!("schema_end {schema_end}")), "{err}");
+        let err = encode_body(&parsed, &raw[..schema_end + 1], &blocks).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = parsed.write(&raw, &blocks[..1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("blocks len 1 != toc entry count 2"), "{err}");
+    }
+
+    /// Blocks that leave a gap, or stop short of `stream_size`, would lose the
+    /// bytes in between: refused.
+    #[test]
+    fn non_contiguous_layout_is_refused() {
+        let raw = body(SCHEMA, &[item(1), item(2)]);
+        let toc = schema_bytes(SCHEMA).len();
+        let write = |raw: &[u8]| {
+            let (parsed, blocks) = decoded(raw);
+            assert_eq!(blocks.len(), 2);
+            parsed.write(raw, &blocks)
+        };
+        assert_eq!(write(&raw).unwrap(), raw);
+
+        let (first, size) = (toc + 12 + 2 * 20, (raw.len() - toc - 52) / 2);
+        // One stray byte between the two blocks.
+        let mut gap = raw.clone();
+        gap.insert(first + size, 0);
+        let second_offset = (first + size + 1) as u32;
+        gap[toc + 32 + 12..toc + 32 + 16].copy_from_slice(&second_offset.to_le_bytes());
+        let err = write(&gap).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let expected = format!("TOC entry 1 starts at {second_offset} where the previous block ended at {}", first + size);
+        assert!(err.to_string().contains(&expected), "{err}");
+
+        let mut long = raw.clone();
+        long.push(0);
+        long[toc + 8..toc + 12].copy_from_slice(&(raw.len() as u32 + 1).to_le_bytes());
+        let err = write(&long).unwrap_err().to_string();
+        assert!(err.contains(&format!("blocks end at {}, stream_size says {}", raw.len(), raw.len() + 1)), "{err}");
+    }
+
+    /// A hand-edited tree whose kinds, values and wrappers disagree is an
+    /// error naming the field, never a body with bytes missing.
+    #[test]
+    fn inconsistent_tree_is_an_error_naming_the_field() {
+        let raw = body(SCHEMA, &[root(&[1], &[10])]);
+        let (parsed, clean) = decoded(&raw);
+        for (name, wanted) in [
+            ("_id", "'_id' kind=FixedPrefix but value is not a Scalar"),
+            ("_text", "'_text' kind=InlineBytes but value mismatch"),
+            ("_keys", "'_keys' kind=DynamicArray but value mismatch"),
+            ("_child", "'_child' kind=ObjectLocator but value mismatch"),
+            ("_items", "'_items' kind=ObjectList but value mismatch"),
+        ] {
+            let mut blocks = clean.clone();
+            blocks[0].fields[at(name)].value = FieldValue::None;
+            let err = parsed.write(&raw, &blocks).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains(wanted), "{err}");
+        }
+
+        let mut blocks = clean.clone();
+        let FieldValue::Locator { child: Some(child), .. } = &mut blocks[0].fields[at("_child")].value else {
+            panic!("_child has no child")
+        };
+        child.mask_bytes.push(0);
+        let err = parsed.write(&raw, &blocks).unwrap_err().to_string();
+        assert!(err.contains("'_child': child mask_bytes len 2 != mbc 1"), "{err}");
+
+        let mut blocks = clean.clone();
+        let FieldValue::ObjectList { elements, .. } = &mut blocks[0].fields[at("_items")].value else {
+            panic!("_items is not a list")
+        };
+        elements[0].locator_wrapper = None;
+        let err = parsed.write(&raw, &blocks).unwrap_err().to_string();
+        assert!(err.contains("class=ItemSaveData missing locator_wrapper"), "{err}");
+    }
+
+    /// The tree check names where in the nesting the undecoded part sits.
+    #[test]
+    fn undecoded_parts_are_reported_with_their_path() {
+        let raw = body(SCHEMA, &[item(1), root(&[1], &[10, 11])]);
+        let (_, clean) = decoded(&raw);
+        assert_eq!(blocks_fully_decoded(&clean), Ok(()));
+
+        let mut blocks = clean.clone();
+        let FieldValue::ObjectList { elements, .. } = &mut blocks[1].fields[at("_items")].value else {
+            panic!("_items is not a list")
+        };
+        elements[1].fields[0].kind = FieldKind::Unknown;
+        let err = blocks_fully_decoded(&blocks).unwrap_err();
+        assert_eq!(err, "block 1 (RootSaveData): _items[1].field 0 (_itemKey) was not decoded");
+
+        let mut blocks = clean;
+        blocks[0].undecoded_ranges = vec![(100, 103), (110, 111)];
+        let err = blocks_fully_decoded(&blocks).unwrap_err();
+        assert_eq!(err, "block 0 (ItemSaveData): 4 undecoded bytes (first at 100..103)");
+    }
+
+    /// `u8` and `u64` scalars in the middle of a block keep the walk aligned
+    /// when the block carries no array, list or locator.
+    #[test]
+    fn scalar_only_block_round_trips() {
+        let schema: &[TypeSpec] = &[(
+            "RootSaveData",
+            &[("_a", "uint8_t", 0, 1), ("_gap", "uint32_t", 0, 4), ("_b", "uint64_t", 0, 8), ("_c", "uint8_t", 2, 1)],
+        )];
+        let raw = body(schema, &[obj("RootSaveData", vec![("_a", u8v(3)), ("_b", u64v(1 << 40)), ("_c", u8v(4))])]);
+        let (parsed, blocks) = decoded(&raw);
+        assert!(matches!(blocks[0].fields[2].value, FieldValue::Scalar(ScalarValue::U64(v)) if v == 1 << 40));
+        assert_eq!(blocks[0].fields[1].kind, FieldKind::Absent);
+        assert_eq!(parsed.write(&raw, &blocks).unwrap(), raw);
+    }
+}

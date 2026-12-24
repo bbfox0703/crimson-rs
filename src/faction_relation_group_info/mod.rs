@@ -277,4 +277,68 @@ mod tests {
         assert_eq!(relation(0x4243, 0x4244), BLOOD_ALLY, "Graymane vs FriendlyCombat");
         assert_eq!(relation(0x4245, 0x4246), BLOOD_ALLY, "HostileCombat vs NPC_Common");
     }
+
+    /// The relation lists of a one-row table whose row carries `lists` after
+    /// `_isBlocked`.
+    fn parse_lists(lists: &[u8]) -> FactionRelationGroupEntry {
+        use crate::test_synthetic::{row, table_206};
+        let mut rest = vec![0];
+        rest.extend(lists);
+        let (body, header) = table_206(&[row(0x4243, "Heroes", rest)], 2, 2);
+        parse_faction_relation_group_info_lossy(&body, &header).remove(0)
+    }
+
+    #[test]
+    fn relation_lists_are_read_in_type_order() {
+        let e = parse_lists(&[
+            1, 0, 0, 0, 0x01, 0x42, // Neutral
+            2, 0, 0, 0, 0x02, 0x42, 0x03, 0x42, // War
+            0, 0, 0, 0, // Agreement
+            1, 0, 0, 0, 0x04, 0x42, // BloodAlly
+        ]);
+        assert_eq!(e.relation_lists, [vec![0x4201], vec![0x4202, 0x4203], vec![], vec![0x4204]]);
+        assert_eq!(e.related, [0x4201, 0x4202, 0x4203, 0x4204]);
+    }
+
+    /// A row whose lists stop parsing keeps its name and the lists before the
+    /// damage.
+    #[test]
+    fn truncated_relation_lists_keep_what_was_read() {
+        let neutral = [1u8, 0, 0, 0, 0x01, 0x42];
+        let with = |tail: &[u8]| parse_lists(&[&neutral[..], tail].concat());
+        let mut too_many = 65u32.to_le_bytes().to_vec();
+        too_many.extend([0x11; 65 * 2 + 8]);
+        for (tail, why) in [
+            (&[2u8, 0, 0][..], "half a count"),
+            (&[2, 0, 0, 0, 0x02, 0x42][..], "a count past the row"),
+            (&too_many[..], "an implausible count"),
+        ] {
+            let e = with(tail);
+            assert_eq!(e.name, "Heroes", "{why}");
+            assert_eq!(e.relation_lists, [vec![0x4201], vec![], vec![], vec![]], "{why}");
+            assert_eq!(e.related, [0x4201], "{why}");
+        }
+        // 64 groups are still a list.
+        let full = with(&[&64u32.to_le_bytes()[..], &[0x11; 64 * 2], &[0; 8]].concat());
+        assert_eq!(full.relation_lists[1], [0x1111; 64]);
+    }
+
+    /// The index may list rows in another order than the body holds them. A
+    /// row ends where the next one on disk begins, so lists cut short are not
+    /// completed from its bytes.
+    #[test]
+    fn a_row_ends_at_the_next_offset_in_the_body() {
+        use crate::test_synthetic::{row, table_legacy};
+        // `_isBlocked`, then a count of 1 without its key.
+        let cut = [0, 1, 0, 0, 0];
+        let rows = [row(1, "Cut", cut), row(2, "Next", [0; 17]), row(3, "Last", [0; 17])];
+        let (body, header) = table_legacy(&rows, 2, 2);
+        // `u16 count`, then 6 bytes per row: the last row goes first.
+        let reordered = [&header[..2], &header[14..20], &header[2..14]].concat();
+        let got: Vec<(u32, usize)> = parse_faction_relation_group_info_lossy(&body, &reordered)
+            .iter()
+            .map(|e| (e.key, e.related.len()))
+            .collect();
+        assert_eq!(got, [(3, 0), (1, 0), (2, 0)]);
+    }
 }

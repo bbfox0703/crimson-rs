@@ -226,4 +226,66 @@ mod tests {
         assert!(read_item_probed(0, |o| read_toy(&b, o), |e| e == b.len()).is_err());
         assert!(InlineCondition::read_from(&[2], &mut 0).is_err());
     }
+
+    /// The tracked read records one range over the tag and the bytecode.
+    #[test]
+    fn tracked_read_covers_tag_and_bytecode() {
+        let b = [0xEE, 1, 5, 6, 0xEE];
+        let read = |o: &mut usize| {
+            let mut ranges = Vec::new();
+            let c = InlineCondition::read_tracked(&b, o, &mut "p.cond".to_owned(), &mut ranges)?;
+            Ok((c, ranges))
+        };
+        let ((c, ranges), end) = read_item_probed(1, read, |end| end == 4).unwrap();
+        assert_eq!((c, end), (InlineCondition(Some(&[5, 6])), 4));
+        let r = &ranges[0];
+        assert_eq!((ranges.len(), r.path.as_str(), r.start, r.end, r.ty), (1, "p.cond", 1, 4, "InlineCondition"));
+    }
+
+    /// Bytecode is probed up to `MAX_INLINE_CONDITION` bytes and no further.
+    #[test]
+    fn bytecode_longer_than_the_limit_is_an_error() {
+        let row = |len: usize| [&[1u8][..], &vec![9; len], &[7, 0, 0, 0]].concat();
+        let read = |b: &[u8]| read_item_probed(0, |o| read_toy(b, o), |e| e == b.len()).map(|v| v.0);
+        assert_eq!(read(&row(MAX_INLINE_CONDITION)).unwrap(), Some(MAX_INLINE_CONDITION));
+        let e = read(&row(MAX_INLINE_CONDITION + 1)).unwrap_err();
+        assert!(e.to_string().contains("no bytecode length up to 1024"), "{e}");
+    }
+
+    /// Each wrong length that lands on a `01` byte costs a whole search of the
+    /// next condition; the budget covers rows with several of those.
+    #[test]
+    fn second_condition_is_found_after_costly_wrong_lengths() {
+        let first = [1, 1, 1, 1, 1, 9];
+        let second = [5, 9, 9];
+        let row = [&[1u8][..], &first, &[1], &second, &[7, 0, 0, 0]].concat();
+        let read = |o: &mut usize| {
+            let a = InlineCondition::read_from(&row, o)?;
+            let b = InlineCondition::read_from(&row, o)?;
+            // The code of the second condition opens with 5.
+            if !b.0.is_some_and(|code| code[0] == 5) || u32::read_from(&row, o)? != 7 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "not the row"));
+            }
+            Ok((a, b))
+        };
+        let (got, end) = read_item_probed(0, read, |e| e == row.len()).unwrap();
+        assert_eq!((got, end), ((InlineCondition(Some(&first)), InlineCondition(Some(&second))), row.len()));
+    }
+
+    /// Bytes that look like conditions everywhere would branch without end; the
+    /// search gives up after its budget of reads.
+    #[test]
+    fn hostile_nesting_stops_at_the_read_budget() {
+        let b = vec![1u8; 4096];
+        let reads = std::cell::Cell::new(0usize);
+        let read = |o: &mut usize| -> io::Result<()> {
+            reads.set(reads.get() + 1);
+            for _ in 0..4 {
+                InlineCondition::read_from(&b, o)?;
+            }
+            Err(io::Error::new(io::ErrorKind::InvalidData, "never a row"))
+        };
+        assert!(read_item_probed(0, read, |_| true).is_err());
+        assert_eq!(reads.get(), 1 + MAX_ATTEMPTS, "the first read, then the budget");
+    }
 }

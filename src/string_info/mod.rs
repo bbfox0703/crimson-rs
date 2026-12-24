@@ -589,4 +589,132 @@ mod tests {
         assert_eq!(parsed.entries[0].hash, 0x04f6d06d);
         assert_eq!(parsed.entries[0].value, "rootlevel");
     }
+
+    use crate::test_synthetic::{Row, lp, row, table_206, table_legacy};
+
+    /// A stringinfo row: no name, then the flag byte and the string.
+    fn string_row(hash: u32, flag: u8, value: &[u8]) -> Row<'static> {
+        let rest = [&[flag][..], &(value.len() as u32).to_le_bytes(), value].concat();
+        row(u64::from(hash), "", rest)
+    }
+
+    /// Hash 0 first, a flag that is not 0, bytes that are not UTF-8, and an
+    /// empty string.
+    fn sample_rows() -> [Row<'static>; 4] {
+        [
+            string_row(0, 0, b"first"),
+            string_row(0x1234_5678, 1, "icône.dds".as_bytes()),
+            string_row(0x99, 0, b"a\xFFb"),
+            string_row(7, 0, b""),
+        ]
+    }
+
+    /// Both layouts and both count widths give the same entries and write back
+    /// byte for byte, whatever the reserved bytes and the text hold.
+    #[test]
+    fn pair_round_trips_in_both_layouts() {
+        for count_width in [2, 4] {
+            for layout in [RowLayout::V206, RowLayout::Legacy] {
+                let (pabgb, pabgh) = match layout {
+                    RowLayout::V206 => table_206(&sample_rows(), count_width, 4),
+                    RowLayout::Legacy => table_legacy(&sample_rows(), count_width, 4),
+                };
+                let what = format!("{layout:?}, {count_width}-byte count");
+                let data = StringInfoData::parse_pair(&pabgb, &pabgh).unwrap();
+                assert_eq!(data.layout, layout, "{what}");
+                let got: Vec<_> = data.entries.iter().map(|e| (e.hash, e.reserved_flag, e.value.as_str())).collect();
+                assert_eq!(
+                    got,
+                    [(0, 0, "first"), (0x1234_5678, 1, "icône.dds"), (0x99, 0, "a\u{FFFD}b"), (7, 0, "")],
+                    "{what}"
+                );
+                assert_eq!(data.entries[2].value_bytes(), b"a\xFFb");
+                // The row index on 2.06, the empty name's length before it.
+                let reserved: Vec<u32> = data.entries.iter().map(|e| e.reserved_zero).collect();
+                assert_eq!(reserved, if layout == RowLayout::V206 { [0, 1, 2, 3] } else { [0; 4] }, "{what}");
+                assert_eq!(data.write_pabgb().unwrap(), pabgb, "{what}");
+                assert_eq!(data.write_pabgh().unwrap(), pabgh, "{what}");
+                assert_eq!(StringInfoData::parse_pabgb(&pabgb).unwrap(), data.entries, "{what}");
+            }
+        }
+    }
+
+    /// Without a parsed index the writer derives one, in the layout of the
+    /// rows, with a `u16` count.
+    #[test]
+    fn index_is_derived_when_there_is_none() {
+        for layout in [RowLayout::V206, RowLayout::Legacy] {
+            let (pabgb, pabgh) = match layout {
+                RowLayout::V206 => table_206(&sample_rows(), 2, 4),
+                RowLayout::Legacy => table_legacy(&sample_rows(), 2, 4),
+            };
+            let entries = StringInfoData::parse_pabgb(&pabgb).unwrap();
+            let data = StringInfoData { entries, index_order: None, layout };
+            assert_eq!(data.write_pabgh().unwrap(), pabgh, "{layout:?}");
+        }
+    }
+
+    /// The index and the body must agree on row count, offsets and hashes.
+    #[test]
+    fn pair_that_disagrees_is_refused() {
+        let error = |pabgb: &[u8], pabgh: &[u8]| StringInfoData::parse_pair(pabgb, pabgh).unwrap_err().to_string();
+        let rows = sample_rows();
+        let (pabgb, pabgh) = table_legacy(&rows, 2, 4);
+        let (_, fewer) = table_legacy(&rows[..3], 2, 4);
+        assert!(error(&pabgb, &fewer).contains("pabgb has 4 entries but pabgh declares 3"));
+
+        let mut moved = pabgh.clone();
+        moved[2 + 8 + 4] += 1; // the second row's offset: 13 + 5 bytes, plus 1
+        let err = error(&pabgb, &moved);
+        assert!(err.contains("entry 1 offset 0x13 != pabgb offset 0x12"), "{err}");
+
+        // The last row ends 1 byte early; the message names where it starts.
+        let last = pabgb.len() - 13;
+        let err = error(&pabgb[..pabgb.len() - 1], &pabgh);
+        assert!(err.contains(&format!("entry at offset 0x{last:X}")), "{err}");
+    }
+
+    /// Two strings with the same lossy text but other bytes are not equal.
+    #[test]
+    fn entries_compare_by_their_bytes() {
+        let read = |value: &[u8]| {
+            let (pabgb, _) = table_206(&[string_row(5, 0, value)], 2, 4);
+            StringInfoData::parse_pabgb(&pabgb).unwrap().remove(0)
+        };
+        assert_eq!(read(b"\xFF").value, read(b"\xFE").value);
+        assert_ne!(read(b"\xFF"), read(b"\xFE"));
+        assert_eq!(read(b"\xFF"), read(b"\xFF"));
+    }
+
+    /// A `u16` count holds 65,535 rows; one more is refused, not truncated,
+    /// unless the index came with a `u32` count.
+    #[test]
+    fn index_count_must_fit_its_width() {
+        let entries = vec![make_entry(1, ""); 65_536];
+        let index = |count_width, named| StringInfoIndex { entries: Vec::new(), count_width, named };
+        let mut data = StringInfoData { entries, index_order: None, layout: RowLayout::V206 };
+        assert_eq!(data.write_pabgh().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        data.layout = RowLayout::Legacy;
+        assert_eq!(data.write_pabgh().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        data.index_order = Some(index(CountWidth::U32, true));
+        let bytes = data.write_pabgh().unwrap();
+        assert_eq!((&bytes[..4], bytes.len()), (&[0u8, 0, 1, 0][..], 4 + 65_536 * 16));
+        data.index_order = None;
+        data.entries.pop();
+        for layout in [RowLayout::Legacy, RowLayout::V206] {
+            data.layout = layout;
+            assert_eq!(data.write_pabgh().unwrap()[..2], [0xFF, 0xFF], "{layout:?}");
+        }
+    }
+
+    /// Stringinfo rows have no name, so a 2.06 index that carries one is a
+    /// table of another kind.
+    #[test]
+    fn index_with_row_names_is_refused() {
+        let named = [Row { name: "Named", ..string_row(0xAB, 0, b"x") }];
+        let (pabgb, pabgh) = table_206(&named, 2, 4);
+        assert!(pabgh.windows(9).any(|w| w == lp("Named")));
+        let err = StringInfoData::parse_pair(&pabgb, &pabgh).unwrap_err().to_string();
+        assert!(err.contains("0x000000AB has a name (\"Named\")"), "{err}");
+    }
 }

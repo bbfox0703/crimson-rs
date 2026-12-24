@@ -732,3 +732,160 @@ mod tests {
         unsafe { crimson_part_prefab_dye_texture_pallete_free(h) };
     }
 }
+
+#[cfg(test)]
+mod synthetic_tests {
+    //! The bridge over a hand-built table: no install needed.
+
+    use super::super::part_prefab_dye_slot_info::synthetic_tests::{bad_path, c_path, text};
+    use super::*;
+    use crate::part_prefab_dye_texture_pallete_info::test_rows::{rest, sub};
+    use crate::test_synthetic::{row, table_206, table_legacy};
+    use std::ffi::CString;
+    use std::ptr;
+
+    /// Palettes 0 and 7; 7 repeats on a later row.
+    fn table() -> (Vec<u8>, Vec<u8>) {
+        let plain = sub(["metal", "ui/m.dds", "tex/m.dds", ""], -1.0);
+        let wool = sub(["cloth", "ui/w.dds", "tex/w.dds", "wool"], 0.25);
+        table_206(
+            &[
+                row(7, "", rest(7, &[wool, plain.clone()])),
+                row(0, "", rest(0, std::slice::from_ref(&plain))),
+                row(7, "", rest(7, &vec![plain; 3])),
+            ],
+            2,
+            2,
+        )
+    }
+
+    fn load((body, header): &(Vec<u8>, Vec<u8>)) -> (i32, *mut CrimsonPartPrefabDyeTexturePalleteHandle) {
+        let mut h = ptr::dangling_mut();
+        let rc = unsafe {
+            crimson_part_prefab_dye_texture_pallete_load_from_bytes(
+                body.as_ptr(), body.len(), header.as_ptr(), header.len(), &mut h,
+            )
+        };
+        (rc, h)
+    }
+
+    fn num(get: impl Fn(*mut u32) -> i32) -> (i32, u32) {
+        let mut v = u32::MAX;
+        let rc = get(&mut v);
+        (rc, v)
+    }
+
+    #[test]
+    fn rows_enumerate_in_table_order_and_a_repeated_key_keeps_its_first_row() {
+        let (rc, h) = load(&table());
+        assert_eq!(rc, error::OK);
+        unsafe {
+            assert_eq!(num(|o| crimson_part_prefab_dye_texture_pallete_entry_count(h, o)), (error::OK, 2));
+            let key = |i| num(|o| crimson_part_prefab_dye_texture_pallete_get_entry_key(h, i, o));
+            assert_eq!([key(0), key(1), key(2)], [(error::OK, 7), (error::OK, 0), (error::OUT_OF_RANGE, 0)]);
+            let subs = |k| num(|o| crimson_part_prefab_dye_texture_pallete_lookup_sub_count(h, k, o));
+            assert_eq!([subs(7), subs(0), subs(1)], [(error::OK, 2), (error::OK, 1), (error::NOT_FOUND, 0)]);
+            crimson_part_prefab_dye_texture_pallete_free(h);
+        }
+    }
+
+    #[test]
+    fn each_getter_reads_its_own_field_of_the_sub() {
+        let (_, h) = load(&table());
+        let strings = |k, s| unsafe {
+            [
+                text(|b, n, r| crimson_part_prefab_dye_texture_pallete_lookup_sub_material_name(h, k, s, b, n, r)),
+                text(|b, n, r| crimson_part_prefab_dye_texture_pallete_lookup_sub_icon_path(h, k, s, b, n, r)),
+                text(|b, n, r| crimson_part_prefab_dye_texture_pallete_lookup_sub_texture_path(h, k, s, b, n, r)),
+                text(|b, n, r| crimson_part_prefab_dye_texture_pallete_lookup_sub_variant_name(h, k, s, b, n, r)),
+            ]
+        };
+        let value = |k, s| {
+            let mut v = f32::MAX;
+            (unsafe { crimson_part_prefab_dye_texture_pallete_lookup_sub_variant_value(h, k, s, &mut v) }, v)
+        };
+        let ok = |s: [&str; 4]| s.map(|s| Ok::<_, i32>(s.to_string()));
+        assert_eq!(strings(7, 0), ok(["cloth", "ui/w.dds", "tex/w.dds", "wool"]));
+        assert_eq!(strings(7, 1), ok(["metal", "ui/m.dds", "tex/m.dds", ""]));
+        assert_eq!([value(7, 0), value(7, 1)], [(error::OK, 0.25), (error::OK, -1.0)]);
+        assert_eq!(strings(7, 2), [const { Err(error::OUT_OF_RANGE) }; 4]);
+        assert_eq!(strings(1, 0), [const { Err(error::NOT_FOUND) }; 4]);
+        assert_eq!(value(7, 2), (error::OUT_OF_RANGE, 0.0));
+        assert_eq!(value(1, 0), (error::NOT_FOUND, 0.0));
+        unsafe { crimson_part_prefab_dye_texture_pallete_free(h) };
+    }
+
+    #[test]
+    fn a_table_that_does_not_read_is_an_error_not_an_empty_handle() {
+        let one = rest(1, &[sub(["cloth", "", "", ""], -1.0)]);
+        // The layout before 2.06: a header without names.
+        assert_eq!(load(&table_legacy(&[row(1, "", one)], 2, 2)), (error::BODY_PARSE, ptr::null_mut()));
+        // A readable header over rows of another shape.
+        assert_eq!(load(&table_206(&[row(1, "", vec![9u8; 40])], 2, 2)), (error::BODY_PARSE, ptr::null_mut()));
+    }
+
+    #[test]
+    fn load_from_file_reads_the_pair_and_tells_bad_paths_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (body, header) = table();
+        let (bp, hp, junk) = (dir.path().join("t.body"), dir.path().join("t.header"), dir.path().join("junk"));
+        std::fs::write(&bp, body).unwrap();
+        std::fs::write(&hp, header).unwrap();
+        std::fs::write(&junk, [0xFFu8; 9]).unwrap();
+        let load = |b: &CString, hd: &CString| {
+            let mut h = ptr::dangling_mut();
+            let rc =
+                unsafe { crimson_part_prefab_dye_texture_pallete_load_from_file(b.as_ptr(), hd.as_ptr(), &mut h) };
+            (rc, h)
+        };
+        let (b, hd, missing) = (c_path(&bp), c_path(&hp), c_path(&dir.path().join("none")));
+        let (rc, h) = load(&b, &hd);
+        assert_eq!(rc, error::OK);
+        assert_eq!(num(|o| unsafe { crimson_part_prefab_dye_texture_pallete_entry_count(h, o) }), (error::OK, 2));
+        unsafe { crimson_part_prefab_dye_texture_pallete_free(h) };
+
+        let null = ptr::null_mut();
+        assert_eq!(load(&bad_path(), &hd), (error::INVALID_PATH, null));
+        assert_eq!(load(&b, &bad_path()), (error::INVALID_PATH, null));
+        assert_eq!(load(&missing, &hd), (error::IO, null));
+        assert_eq!(load(&b, &missing), (error::IO, null));
+        assert_eq!(load(&b, &c_path(&junk)), (error::BODY_PARSE, null));
+    }
+
+    #[test]
+    fn every_entry_point_refuses_null_pointers() {
+        let (_, live) = load(&table());
+        let live = live.cast_const();
+        let (mut w, mut f, mut need) = (0u32, 0f32, 0usize);
+        let p = CString::new("x").unwrap();
+        let mut h = ptr::null_mut();
+        let nb = ptr::null_mut::<u8>();
+        unsafe {
+            for (h, w, f) in [(ptr::null(), &raw mut w, &raw mut f), (live, ptr::null_mut(), ptr::null_mut())] {
+                assert_eq!(crimson_part_prefab_dye_texture_pallete_entry_count(h, w), error::NULL_ARG);
+                assert_eq!(crimson_part_prefab_dye_texture_pallete_lookup_sub_count(h, 7, w), error::NULL_ARG);
+                assert_eq!(crimson_part_prefab_dye_texture_pallete_get_entry_key(h, 0, w), error::NULL_ARG);
+                assert_eq!(crimson_part_prefab_dye_texture_pallete_lookup_sub_variant_value(h, 7, 0, f), error::NULL_ARG);
+            }
+            for (len, r) in [(0, ptr::null_mut()), (8, &raw mut need)] {
+                assert_eq!(
+                    crimson_part_prefab_dye_texture_pallete_lookup_sub_icon_path(live, 7, 0, nb, len, r),
+                    error::NULL_ARG
+                );
+            }
+            for (b, hd, o) in [
+                (ptr::null(), p.as_ptr(), &raw mut h),
+                (p.as_ptr(), ptr::null(), &raw mut h),
+                (p.as_ptr(), p.as_ptr(), ptr::null_mut()),
+            ] {
+                assert_eq!(crimson_part_prefab_dye_texture_pallete_load_from_file(b, hd, o), error::NULL_ARG);
+            }
+            assert_eq!(
+                crimson_part_prefab_dye_texture_pallete_load_from_bytes(ptr::null(), 0, ptr::null(), 0, ptr::null_mut()),
+                error::NULL_ARG
+            );
+            crimson_part_prefab_dye_texture_pallete_free(live.cast_mut());
+            crimson_part_prefab_dye_texture_pallete_free(ptr::null_mut());
+        }
+    }
+}

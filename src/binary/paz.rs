@@ -1420,4 +1420,352 @@ mod tests {
         assert!(file.file.compressed_size < 1000); // should actually compress
         assert_eq!(file.file.compression, Compression::Lz4);
     }
+
+    // ── Per-mip layout ────────────────────────────────────────────────
+
+    /// A DDS header: `mips` levels of a `side` x `side` texture. `fourcc` is
+    /// set when non-empty, otherwise the format is `bpp` bits of plain RGB.
+    fn dds_header(side: u32, mips: u32, fourcc: &[u8], bpp: u32) -> Vec<u8> {
+        let mut h = vec![0u8; 128];
+        h[..4].copy_from_slice(b"DDS ");
+        let mut put = |at: usize, v: u32| h[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(4, 124);
+        put(8, 0x0002_1007);
+        put(12, side);
+        put(16, side);
+        put(28, mips);
+        put(80, if fourcc.is_empty() { 0x40 } else { 0x4 });
+        put(88, bpp);
+        h[84..84 + fourcc.len()].copy_from_slice(fourcc);
+        h
+    }
+
+    /// [`dds_header`] with the DX10 extension naming a DXGI format.
+    fn dx10_header(side: u32, mips: u32, dxgi: u32) -> Vec<u8> {
+        let mut h = dds_header(side, mips, b"DX10", 0);
+        h.extend_from_slice(&dxgi.to_le_bytes());
+        h.extend_from_slice(&[0; 16]);
+        h
+    }
+
+    /// Pack `mips` behind `header` as the per-mip layout: every level its own
+    /// LZ4 block, its packed size in the header slot. Returns the packed entry
+    /// and what it decodes to.
+    fn pack_per_mip(mut header: Vec<u8>, mips: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+        let packed: Vec<Vec<u8>> = mips.iter().map(|m| lz4_flex::block::compress(m)).collect();
+        for (i, p) in packed.iter().enumerate() {
+            header[0x20 + i * 4..0x24 + i * 4].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        }
+        ([&header[..], &packed.concat()].concat(), [&header[..], &mips.concat()].concat())
+    }
+
+    /// The size of a mip level follows from the pixel format. The bits per
+    /// pixel are DXGI's own, so a format put in the wrong class does not decode.
+    #[test]
+    fn partial_per_mip_knows_each_pixel_format() {
+        let dxgi: &[(&[u32], usize)] = &[
+            (&[2], 128),
+            (&[10], 64),
+            (&[24, 25, 28, 29, 31, 41, 43, 87, 91], 32),
+            (&[54, 55], 16),
+            (&[61, 62], 8),
+            (&[70, 71, 72, 79, 80, 81], 4),
+            (&[73, 74, 77, 78, 82, 83, 84, 94, 95, 96, 97, 98, 99], 8),
+        ];
+        let fourcc: [(&[u8], usize); 7] =
+            [(b"DXT1", 4), (b"BC4U", 4), (b"ATI1", 4), (b"DXT3", 8), (b"DXT5", 8), (b"BC5U", 8), (b"ATI2", 8)];
+        let mut cases: Vec<(String, Vec<u8>, usize)> = Vec::new();
+        for (codes, bpp) in dxgi {
+            cases.extend(codes.iter().map(|&c| (format!("DXGI {c}"), dx10_header(64, 2, c), *bpp)));
+        }
+        cases.extend(fourcc.map(|(f, bpp)| (String::from_utf8_lossy(f).into_owned(), dds_header(64, 2, f, 0), bpp)));
+        cases.extend([8, 16, 24, 32].map(|bpp| (format!("RGB {bpp}"), dds_header(64, 2, b"", bpp as u32), bpp)));
+        for (name, header, bpp) in cases {
+            let mips = [vec![0x11; 64 * 64 * bpp / 8], vec![0x22; 32 * 32 * bpp / 8]];
+            let (packed, plain) = pack_per_mip(header, &mips);
+            let out = decompress_partial(&packed, plain.len()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(out == plain, "{name}: wrong bytes");
+        }
+    }
+
+    /// Block formats store at least one 4x4 block per level, down to 1x1.
+    #[test]
+    fn partial_per_mip_rounds_small_levels_up_to_a_block() {
+        let sizes = [2048, 512, 128, 32, 8, 8, 8]; // 64 px down to 1 px, 8-byte blocks
+        let mips: Vec<Vec<u8>> = sizes.iter().map(|&n| vec![0x33; n]).collect();
+        let mut header = dds_header(64, 7, b"DXT1", 0);
+        let mip0 = lz4_flex::block::compress(&mips[0]);
+        header[0x20..0x24].copy_from_slice(&(mip0.len() as u32).to_le_bytes());
+        // The other slots stay 0: those levels follow raw.
+        let packed = [&header[..], &mip0, &mips[1..].concat()].concat();
+        let plain = [&header[..], &mips.concat()].concat();
+        assert!(decompress_partial(&packed, plain.len()).unwrap() == plain);
+    }
+
+    /// Width and height shrink separately.
+    #[test]
+    fn partial_per_mip_reads_textures_that_are_not_square() {
+        let mut header = dds_header(64, 3, b"DXT5", 0);
+        header[12..16].copy_from_slice(&16u32.to_le_bytes());
+        // 16x4, 8x2 and 4x1 blocks of 16 bytes.
+        let (packed, plain) = pack_per_mip(header, &[vec![1; 1024], vec![2; 256], vec![3; 64]]);
+        assert!(decompress_partial(&packed, plain.len()).unwrap() == plain);
+    }
+
+    /// An LZ4 block of data without repeats is a little longer than the data;
+    /// such a level still decodes.
+    #[test]
+    fn partial_per_mip_takes_levels_that_lz4_makes_longer() {
+        let (packed, plain) = pack_per_mip(dds_header(8, 2, b"DXT1", 0), &[(0..32).collect(), (100..108).collect()]);
+        assert_eq!((packed[0x20], packed[0x24]), (34, 9), "both slots exceed the 32 and 8 bytes of the levels");
+        assert!(decompress_partial(&packed, plain.len()).unwrap() == plain);
+    }
+
+    /// The header has 11 size slots; the twelfth level has none and is raw.
+    #[test]
+    fn partial_per_mip_uses_all_eleven_slots() {
+        // 2048 px down to 1 px in 8-byte blocks; the last three are one block.
+        let mips: Vec<Vec<u8>> = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0]
+            .iter()
+            .enumerate()
+            .map(|(level, &log2_blocks)| vec![level as u8; 8 << (2 * log2_blocks)])
+            .collect();
+        let (mut packed, mut plain) = pack_per_mip(dds_header(2048, 12, b"DXT1", 0), &mips[..11]);
+        packed.extend(&mips[11]);
+        plain.extend(&mips[11]);
+        assert!(decompress_partial(&packed, plain.len()).unwrap() == plain);
+    }
+
+    /// Without the header's mip-count flag the texture is one level, whatever
+    /// the count field holds.
+    #[test]
+    fn dds_level_count_needs_its_flag() {
+        let mut header = dds_header(64, 5, b"DXT1", 0);
+        assert_eq!(DdsInfo::parse(&header).unwrap().mip_count, 5);
+        header[8..12].copy_from_slice(&0x1007u32.to_le_bytes());
+        let info = DdsInfo::parse(&header).unwrap();
+        assert_eq!((info.mip_count, info.expected_total_size()), (1, Some(128 + 2048)));
+    }
+
+    /// The header and LZ4 layout must give exactly the declared size.
+    #[test]
+    fn partial_header_plus_lz4_of_another_length_is_an_error() {
+        let header = [7u8; 128];
+        let packed = [&header[..], &lz4_flex::block::compress_with_dict(&[7; 400], &header)].concat();
+        assert_eq!(decompress_partial(&packed, 528).unwrap(), [7; 528]);
+        for size in [527, 529] {
+            assert_eq!(decompress_partial(&packed, size).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    /// Entries that nearly are the per-mip layout are refused, not decoded into
+    /// a file of the right length with wrong bytes.
+    #[test]
+    fn partial_per_mip_refuses_what_does_not_add_up() {
+        let mips = [vec![0x11; 2048], vec![0x22; 512]];
+        let (good, plain) = pack_per_mip(dds_header(64, 2, b"DXT1", 0), &mips);
+        assert!(decompress_partial(&good, plain.len()).is_ok());
+
+        type Edit = fn(&mut Vec<u8>);
+        let cases: [(&str, Edit); 14] = [
+            ("not a DDS", |d| d[0] = b'X'),
+            ("unknown FourCC", |d| d[84..88].copy_from_slice(b"ABCD")),
+            ("unknown DXGI code", |d| {
+                d[84..88].copy_from_slice(b"DX10");
+                d[128..132].copy_from_slice(&5u32.to_le_bytes());
+            }),
+            ("DX10 header cut", |d| {
+                d[84..88].copy_from_slice(b"DX10");
+                d.truncate(140);
+            }),
+            ("no pixel format flags", |d| d[80..84].fill(0)),
+            ("plain pixels of 0 bits", |d| d[80] = 0x40),
+            ("plain pixels of 4 bits", |d| {
+                d[80] = 0x40;
+                d[88] = 4;
+            }),
+            ("plain pixels of 136 bits", |d| {
+                d[80] = 0x40;
+                d[88] = 136;
+            }),
+            ("another size", |d| d[12] = 32),
+            ("one more level", |d| d[28] = 3),
+            ("level larger than its raw size", |d| d[0x20..0x24].copy_from_slice(&2100u32.to_le_bytes())),
+            ("level past the data", |d| d[0x24..0x28].copy_from_slice(&500u32.to_le_bytes())),
+            ("raw levels past the data", |d| d[0x24..0x28].fill(0)),
+            ("bytes left over", |d| d.push(0)),
+        ];
+        for (what, edit) in cases {
+            let mut bad = good.clone();
+            edit(&mut bad);
+            let err = decompress_partial(&bad, plain.len()).err().unwrap_or_else(|| panic!("{what}: decoded"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{what}: {err}");
+        }
+
+        // 12 bits a pixel has no whole byte size, whatever the levels hold.
+        let (odd, plain_odd) = pack_per_mip(dds_header(64, 2, b"", 12), &[vec![1; 64 * 64], vec![2; 32 * 32]]);
+        assert!(decompress_partial(&odd, plain_odd.len()).is_err(), "plain pixels of 12 bits");
+
+        // Levels whose LZ4 block holds another length than the level has.
+        let (short, _) = pack_per_mip(dds_header(64, 2, b"DXT1", 0), &[mips[0].clone(), vec![0x22; 511]]);
+        assert!(decompress_partial(&short, plain.len()).is_err(), "level one byte short");
+
+        // A header that counts no levels has no per-mip layout: this one adds
+        // up as a single level that is not there.
+        let none = [&dds_header(64, 0, b"DXT1", 0)[..], &[0xFF; 64]].concat();
+        assert!(decompress_partial(&none, 128 + 2048).is_err(), "no levels");
+    }
+
+    // ── Codec and cipher limits ───────────────────────────────────────
+
+    /// QuickLZ is recognised in a PAMT but has no codec here; the ciphers
+    /// other than ChaCha20 likewise.
+    #[test]
+    fn unsupported_codecs_say_so() {
+        assert_eq!(compress(b"x", Compression::QuickLz).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(decompress(b"x", Compression::QuickLz, 1).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        for crypto in [CryptoType::Ice, CryptoType::Aes] {
+            let err = process_file(b"x", Compression::None, crypto, &[0; 3], "a").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{crypto:?}");
+        }
+    }
+
+    #[test]
+    fn damaged_streams_are_errors() {
+        assert_eq!(decompress(&[0xF0], Compression::Lz4, 20).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(decompress(b"not zlib", Compression::Zlib, 20).is_err());
+    }
+
+    /// The PAMT flags byte: compression in the low nibble, cipher in the high.
+    #[test]
+    fn process_file_reports_the_flags_it_used() {
+        let flags = |c, k| process_file(b"payload", c, k, &[1, 2, 3], "d/f.bin").unwrap().1;
+        assert_eq!(flags(Compression::None, CryptoType::None), 0x00);
+        assert_eq!(flags(Compression::Lz4, CryptoType::None), 0x02);
+        assert_eq!(flags(Compression::Zlib, CryptoType::ChaCha20), 0x33);
+    }
+
+    // ── Builder and extraction ────────────────────────────────────────
+
+    fn builder(dir: &Path, max_chunk_size: u64) -> PackGroupBuilder {
+        PackGroupBuilder::new(dir, Compression::None, CryptoType::None, [0, 0, 0], max_chunk_size)
+    }
+
+    /// Files spread over several chunks extract back to their own bytes, one in
+    /// the archive root included.
+    #[test]
+    fn extracts_every_file_from_a_chunked_group() {
+        let dir = make_tempdir();
+        let source = dir.path().join("source.txt");
+        std::fs::write(&source, b"read from disk").unwrap();
+        let mut b = PackGroupBuilder::new(dir.path(), Compression::Zlib, CryptoType::ChaCha20, [2, 14, 97], 40);
+        b.add_file_from_path("", "root.txt", &source).unwrap();
+        let mut expected = vec![(String::new(), "root.txt".to_string(), b"read from disk".to_vec())];
+        for i in 0..6u8 {
+            let data: Vec<u8> = (0..30).map(|j| i.wrapping_mul(37) ^ j).collect();
+            let (d, f) = (format!("dir{}", i % 2), format!("f{i}.bin"));
+            b.add_file(&d, &f, &data).unwrap();
+            expected.push((d, f, data));
+        }
+        let missing = b.add_file_from_path("", "gone.txt", &dir.path().join("gone.txt")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        let pamt = PackMeta::parse(&b.finish().unwrap(), None).unwrap();
+
+        // The PAMT describes the chunk files next to it.
+        assert!(pamt.chunks.len() > 1);
+        for c in &pamt.chunks {
+            let paz = std::fs::read(dir.path().join(format!("{}.paz", c.id))).unwrap();
+            assert_eq!((c.size as usize, c.checksum), (paz.len(), checksum::calculate_checksum(&paz)));
+        }
+        for (d, name, data) in &expected {
+            let resolved = pamt.directories.iter().find(|x| x.path == *d).unwrap();
+            let file = resolved.files.iter().find(|f| f.name == *name).unwrap();
+            let out = extract_file(dir.path(), file, d, &pamt.header.encrypt_info.encrypt_info).unwrap();
+            assert_eq!(out, *data, "{d}/{name}");
+        }
+        assert_eq!(pamt.directories.iter().map(|d| d.files.len()).sum::<usize>(), expected.len());
+    }
+
+    /// A chunk may be exactly `max_chunk_size` long; the next byte starts
+    /// another.
+    #[test]
+    fn chunk_is_filled_up_to_the_limit() {
+        let dir = make_tempdir();
+        let mut b = builder(dir.path(), 10);
+        for (name, len) in [("a", 4), ("b", 6), ("c", 1)] {
+            b.add_file("d", name, &vec![1; len]).unwrap();
+        }
+        let pamt = PackMeta::parse(&b.finish().unwrap(), None).unwrap();
+        assert_eq!(pamt.chunks.iter().map(|c| (c.id, c.size)).collect::<Vec<_>>(), [(0, 10), (1, 1)]);
+    }
+
+    /// Build a one-file group, rewrite its flags byte, and extract the file.
+    fn extract_with_flags(dir: &Path, stored: &[u8], size: u32, flags: u8) -> io::Result<Vec<u8>> {
+        let mut b = builder(dir, 1 << 20);
+        b.add_file("ui", "a.dds", stored).unwrap();
+        let mut pamt = PackMeta::parse(&b.finish().unwrap(), None).unwrap();
+        pamt.raw_files[0].flags = flags;
+        pamt.raw_files[0].uncompressed_size = size;
+        let pamt = PackMeta::parse(&pamt.to_bytes_with_checksum().unwrap(), None).unwrap();
+        extract_file(dir, &pamt.directories[0].files[0], "ui", &[0, 0, 0])
+    }
+
+    /// Compression 1 goes through the partial decoder, and a cipher with no
+    /// implementation is named.
+    #[test]
+    fn extraction_follows_the_flags_byte() {
+        let dir = make_tempdir();
+        let (packed, plain) = pack_per_mip(dds_header(64, 1, b"DXT5", 0), &[vec![7; 4096]]);
+        let size = plain.len() as u32;
+        assert!(extract_with_flags(dir.path(), &packed, size, 0x01).unwrap() == plain);
+        for (flags, name) in [(0x10, "Ice"), (0x20, "Aes")] {
+            let err = extract_with_flags(dir.path(), &packed, size, flags).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert!(err.to_string().contains(name), "{err}");
+        }
+    }
+
+    /// A chunk that is missing or shorter than the PAMT says is an error that
+    /// names the file.
+    #[test]
+    fn extraction_reports_a_missing_or_short_chunk() {
+        let dir = make_tempdir();
+        let mut b = builder(dir.path(), 1 << 20);
+        b.add_file("d", "a.bin", &[1; 10]).unwrap();
+        b.add_file("d", "b.bin", &[2; 10]).unwrap();
+        let pamt = PackMeta::parse(&b.finish().unwrap(), None).unwrap();
+        let files = &pamt.directories[0].files;
+        let paz = dir.path().join("0.paz");
+
+        std::fs::write(&paz, [1; 19]).unwrap();
+        assert_eq!(extract_file(dir.path(), &files[0], "d", &[0; 3]).unwrap(), [1; 10]);
+        let err = extract_file(dir.path(), &files[1], "d", &[0; 3]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("10..20 runs past the chunk (19 bytes)"), "{err}");
+
+        std::fs::remove_file(&paz).unwrap();
+        let err = extract_file(dir.path(), &files[0], "d", &[0; 3]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("0.paz"), "{err}");
+    }
+
+    /// A group needs a file, and its extension table has 256 entries of which
+    /// the first is the empty one.
+    #[test]
+    fn builder_refuses_what_a_pamt_cannot_hold() {
+        let dir = make_tempdir();
+        assert_eq!(builder(dir.path(), 100).finish().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(!dir.path().join("0.pamt").exists());
+
+        let with_extensions = |n: usize| {
+            let mut b = builder(dir.path(), 1 << 20);
+            for i in 0..n {
+                b.add_file("d", &format!("f.e{i}"), b"x").unwrap();
+            }
+            b.finish()
+        };
+        let pamt = PackMeta::parse(&with_extensions(255).unwrap(), None).unwrap();
+        assert_eq!(pamt.directories[0].files[254].name, "f.e254");
+        assert_eq!(with_extensions(256).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
 }

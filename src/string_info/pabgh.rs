@@ -199,4 +199,23 @@ mod tests {
         let bad = [0x02, 0x00, 0x01, 0x00, 0x00, 0x00];
         assert!(parse_pabgh(&bad).is_err());
     }
+
+    /// The hash and offset writer has no row sizes, so it refuses a 2.06 index
+    /// instead of writing it in the older layout.
+    #[test]
+    fn named_index_is_not_written_without_sizes() {
+        let (_, bytes) = crate::test_synthetic::table_206(&[crate::test_synthetic::row(3, "", [0; 5])], 2, 4);
+        let index = parse_pabgh(&bytes).unwrap();
+        assert!(index.named);
+        assert_eq!(index.entries, [StringIndexEntry { hash: 3, offset: 0 }]);
+        assert_eq!(write_pabgh(&index).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn pabgh_without_a_whole_count_is_an_error() {
+        for len in 0..2 {
+            let err = parse_pabgh(&vec![0; len]).unwrap_err();
+            assert!(err.to_string().contains(&format!("file size {len} ")), "{err}");
+        }
+    }
 }

@@ -30,6 +30,8 @@
 mod buff_data;
 mod pabgh;
 pub(crate) mod post_buff;
+#[cfg(test)]
+pub(crate) mod test_rows;
 
 pub use buff_data::{BuffData, BuffDataBody, SkillFormat, TailSizeCache};
 pub use pabgh::{SkillIndexEntry, entry_ranges, parse_pabgh, write_pabgh};
@@ -717,4 +719,420 @@ pub(crate) fn read_name_bytes(data: &[u8], offset: &mut usize) -> io::Result<Vec
 pub(crate) fn write_name_bytes<W: io::Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
     (bytes.len() as u32).write_to(w)?;
     w.write_all(bytes)
+}
+
+/// The parser on hand-built entries; nothing here needs the game.
+#[cfg(test)]
+mod tests {
+    use super::test_rows::{buff, entry, head, matrix, plain_buff, tail};
+    use super::*;
+    use crate::item_info::test_rows::le;
+    use crate::test_synthetic::{row, table_206, table_legacy};
+
+    /// `(header, body)` in the 2.06 layout, keys from 1 up.
+    fn table(entries: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+        let rows: Vec<_> = entries.iter().enumerate().map(|(i, e)| row(i as u64 + 1, "Skill", e.clone())).collect();
+        let (body, header) = table_206(&rows, 2, 4);
+        (header, body)
+    }
+
+    fn legacy(entries: &[Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+        let rows: Vec<_> = entries.iter().enumerate().map(|(i, e)| row(i as u64 + 1, "Skill", e.clone())).collect();
+        let (body, header) = table_legacy(&rows, 2, 4);
+        (header, body)
+    }
+
+    /// Parse and check that the pair writes back byte for byte.
+    fn parse((header, body): &(Vec<u8>, Vec<u8>)) -> SkillData {
+        let data = SkillData::parse(header, body).unwrap();
+        assert_eq!(&data.write().unwrap(), &(header.clone(), body.clone()));
+        data
+    }
+
+    /// The decoded buffs of entry `i`, `None` where the flag says null.
+    fn buffs(data: &SkillData, i: usize) -> Vec<Vec<Option<&BuffDataBody>>> {
+        let levels = data.entries[i].buff_level_list.as_ref().expect("a decoded matrix");
+        levels.iter().map(|l| l.iter().map(|b| b.body.as_ref()).collect()).collect()
+    }
+
+    /// Every field reads from its documented place: the builders give each a
+    /// value of its own.
+    #[test]
+    fn entry_fields_read_from_their_own_positions() {
+        let m = matrix(&[&[plain_buff(33, &[0xAA, 0xBB])]]);
+        let rows = [row(77, "Skill_One", entry(m))];
+        let (body, header) = table_206(&rows, 2, 4);
+        let data = parse(&(header, body));
+        assert_eq!((data.format, data.row_indices.as_deref()), (SkillFormat::InlineCondition, Some(&[0][..])));
+        let e = &data.entries[0];
+        assert_eq!((e.key, &e.name_bytes[..], e.unk_post_key), (77, &b"Skill_One"[..], 10));
+        assert_eq!((e.is_blocked, e.pad_01), (20, [21, 22, 23]));
+        assert!(e.buff_raw_fallback.is_none());
+
+        let p = &e.post_buff;
+        assert_eq!(
+            [
+                p.is_learn_use_artifact,
+                p.allow_skill_with_low_resource,
+                p.ui_type,
+                p.is_ui_use_allowed,
+                p.apply_type,
+                p.damage_type,
+                p.unk_pre_damage_type,
+                p.is_use_child_pattern_description_buff_data,
+            ],
+            [11, 12, 13, 14, 15, 16, 17, 18]
+        );
+        assert_eq!(
+            [
+                p.learn_level,
+                p.icon_path,
+                p.parent_skill,
+                p.learn_knowledge_info,
+                p.faction_info,
+                p.buff_sustain_flag,
+                p.max_level,
+                p.skill_group_key,
+                p.need_upgrade_item_info,
+            ],
+            [1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018]
+        );
+        let graph = |g: &Graph| (g.val0, g.val1, g.val2, g.val3);
+        assert_eq!(graph(&p.need_upgrade_item_count_graph), (-1, -2, -3, 1004));
+        assert_eq!(graph(&p.need_upgrade_experience_graph), (-5, -6, -7, 1008));
+        assert_eq!((&p.usable_character_info_list[..], &p.usable_condition[..]), (&[101, 102][..], &[103][..]));
+        let stats = |l: &[ResourceStat]| {
+            l.iter().map(|s| (s.stat_type, s.stat_hash, s.flag, s.value, s.hash2, s.hash3)).collect::<Vec<_>>()
+        };
+        assert_eq!(stats(&p.use_resource_stat_list), [(50, 51, 7, -50, 52, 53)]);
+        assert_eq!(stats(&p.use_driver_resource_stat_list), [(60, 61, 7, -60, 62, 63), (70, 71, 7, -70, 72, 73)]);
+        let item = &p.use_resource_item_list[0];
+        assert_eq!((item.item_hash, item.count, p.use_battery_stat), (104, -105, 106));
+        assert_eq!((&p.reserve_slot_info_list[..], &p.skill_group_key_list[..]), (&[107][..], &[108, 109][..]));
+        assert_eq!((&p.dev_skill_name[..], &p.dev_skill_desc[..]), (&b"dev name"[..], &b"dev description"[..]));
+        assert_eq!(p.video_path, 110);
+
+        let b = buffs(&data, 0)[0][0].unwrap();
+        assert_eq!((b.type_id, b.field_12, b.field_16, b.field_20, b.field_21), (33, 12, 16, 20, 21));
+        assert_eq!((b.field_24, b.field_32, b.field_40, &b.field_48[..]), (-24, 32, 40, &b"f48"[..]));
+        assert_eq!((b.field_56, b.field_58, b.field_60), (56, Some(58), 0));
+        assert_eq!(b.field_60_condition.as_deref(), Some(&[0u8][..]));
+        assert_eq!((b.field_62, b.field_64, b.field_66, b.field_68, b.field_69), (62, 64, 66, 68, 69));
+        assert_eq!((b.field_88, b.field_90, &b.field_96_list[..]), (88, 90, &[961, 962][..]));
+        assert_eq!((b.field_128, b.field_72, b.field_76, b.field_80, b.field_84), (128, 72, 76, 80, 84));
+        assert_eq!((&b.field_112_list[..], b.field_132, b.field_136), (&[1121][..], 132, 136));
+        assert_eq!(b.subclass_tail, [0xAA, 0xBB]);
+    }
+
+    /// A tail size found on one entry serves every later buff of the type: the
+    /// second entry has two such buffs, which a probe alone cannot split.
+    #[test]
+    fn tail_size_found_once_is_reused() {
+        let one = entry(matrix(&[&[plain_buff(5, &[1, 2, 3])]]));
+        let null = vec![1u8];
+        let many = entry(matrix(&[
+            &[plain_buff(5, &[4, 5, 6]), null.clone(), plain_buff(5, &[7, 8, 9])],
+            &[],
+            &[null, plain_buff(6, &[0xEE])],
+        ]));
+        let data = parse(&table(&[one.clone(), many.clone()]));
+        let tails: Vec<Vec<_>> = buffs(&data, 1)
+            .iter()
+            .map(|l| l.iter().map(|b| b.map(|b| (b.type_id, b.subclass_tail.clone()))).collect())
+            .collect();
+        assert_eq!(
+            tails,
+            [vec![Some((5, vec![4, 5, 6])), None, Some((5, vec![7, 8, 9]))], vec![], vec![None, Some((6, vec![0xEE]))]]
+        );
+
+        // The other way round the sizes are not known yet: the first entry
+        // keeps its matrix raw, and still writes back.
+        let data = parse(&table(&[many, one]));
+        assert!(data.entries[0].buff_level_list.is_none());
+        assert_eq!(buffs(&data, 1)[0][0].unwrap().subclass_tail, [1, 2, 3]);
+    }
+
+    /// Bytecode lengths are found together with an unknown tail size, and for
+    /// several conditions in one entry.
+    #[test]
+    fn inline_condition_lengths_are_probed() {
+        let with = |tid, cond: &[u8], sub: &[u8]| buff(SkillFormat::InlineCondition, tid, cond, sub);
+        let (a, b, c): (&[u8], &[u8], &[u8]) = (&[1, 3, 0x73, 1, 9], &[1, 0x44], &[1, 5, 6, 7, 8, 9, 0x0A]);
+        let data = parse(&table(&[
+            entry(matrix(&[&[with(7, a, &[0xC1, 0xC2])]])),
+            entry(matrix(&[&[with(7, b, &[0xC3, 0xC4]), vec![1]], &[with(7, c, &[0xC5, 0xC6]), with(7, &[0], &[0xC7, 0xC8])]])),
+        ]));
+        let got: Vec<_> = (0..2)
+            .flat_map(|i| buffs(&data, i).concat())
+            .flatten()
+            .map(|b| (b.field_60_condition.clone().unwrap(), b.subclass_tail.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (a.to_vec(), vec![0xC1, 0xC2]),
+                (b.to_vec(), vec![0xC3, 0xC4]),
+                (c.to_vec(), vec![0xC5, 0xC6]),
+                (vec![0], vec![0xC7, 0xC8]),
+            ]
+        );
+    }
+
+    /// A matrix the parser cannot resolve is kept as raw bytes, from the end of
+    /// the head to the start of the tail, and the fields around it still read.
+    #[test]
+    fn unresolvable_matrix_falls_back_to_its_raw_bytes() {
+        let known = entry(matrix(&[&[plain_buff(5, &[1, 2, 3])]]));
+        let fill = |n| vec![0xF7u8; n];
+        // The last byte before the tail is 0 where a buff precedes the bad one:
+        // any other value reads as the flag of a null buff.
+        let bad_tag = buff(SkillFormat::InlineCondition, 5, &[2], &[1, 2, 0]);
+        // The count of `field_96_list`, just ahead of its first element.
+        let mut huge_list = plain_buff(5, &[1, 2, 3]);
+        let first = huge_list.windows(4).position(|w| w == 961u32.to_le_bytes()).unwrap();
+        huge_list[first - 4..first].copy_from_slice(&u32::MAX.to_le_bytes());
+        let cases: [(&str, Vec<u8>); 9] = [
+            // The shortest matrix there is: the tail starts right behind it.
+            ("level count over 100 alone", le![101u32]),
+            ("list count past the entry", matrix(&[&[huge_list]])),
+            ("level count over 100", le![101u32, fill(9)]),
+            ("buff count over 200", le![1u32, 201u32, fill(9)]),
+            ("condition tag 2", matrix(&[std::slice::from_ref(&bad_tag)])),
+            ("condition tag 2 behind an unknown type", matrix(&[&[plain_buff(6, &[1]), bad_tag]])),
+            // Type 5 takes three bytes elsewhere in the table.
+            ("a longer tail than the known size", matrix(&[&[plain_buff(5, &[1, 2, 3, 0xF7])]])),
+            ("two buffs of an unknown type", matrix(&[&[plain_buff(6, &[0]), plain_buff(6, &[0])]])),
+            ("a condition no length fits", matrix(&[&[
+                buff(SkillFormat::InlineCondition, 8, &[1, 9, 9], &[0]),
+                buff(SkillFormat::InlineCondition, 8, &[1, 9, 9], &[0]),
+            ]])),
+        ];
+        for (what, m) in cases {
+            let data = parse(&table(&[known.clone(), entry(m.clone())]));
+            let e = &data.entries[1];
+            assert!(e.buff_level_list.is_none(), "{what}");
+            assert_eq!(e.buff_raw_fallback.as_deref(), Some(&m[..]), "{what}");
+            assert_eq!((e.is_blocked, e.post_buff.video_path), (20, 110), "{what}");
+            assert_eq!(e.post_buff.dev_skill_name, b"dev name", "{what}");
+        }
+    }
+
+    /// A known tail size that runs past the entry is not a match either.
+    #[test]
+    fn known_tail_size_past_the_entry_falls_back() {
+        let long = entry(matrix(&[&[plain_buff(5, &[0xF7; 400])]]));
+        let short = matrix(&[&[plain_buff(5, &[1])]]);
+        // The same behind a buff whose own tail size is still unknown.
+        let behind = matrix(&[&[plain_buff(6, &[0]), plain_buff(5, &[0])]]);
+        let data = parse(&table(&[long, entry(short.clone()), entry(behind.clone())]));
+        assert_eq!(buffs(&data, 0)[0][0].unwrap().subclass_tail.len(), 400);
+        assert_eq!(data.entries[1].buff_raw_fallback.as_deref(), Some(&short[..]));
+        assert_eq!(data.entries[2].buff_raw_fallback.as_deref(), Some(&behind[..]));
+    }
+
+    /// A bytecode length can let the common base read and still be wrong. Here
+    /// one four bytes short takes `field_90` for the list count and 90 elements
+    /// out of the long tail; the rest of the entry then does not fit.
+    #[test]
+    fn bytecode_length_must_fit_the_rest_of_the_entry() {
+        let cond = [1u8, 9, 9, 9, 9, 9];
+        let long = [0u8; 400];
+        let b = buff(SkillFormat::InlineCondition, 5, &cond, &long);
+        let mut at = 0;
+        buff_data::read_common_base_with(&b[1..], &mut at, SkillFormat::InlineCondition, Some(2)).unwrap();
+
+        let data = parse(&table(&[
+            entry(matrix(&[&[plain_buff(5, &long)]])),
+            entry(matrix(&[&[b.clone(), b]])),
+        ]));
+        for b in &buffs(&data, 1)[0] {
+            let b = b.unwrap();
+            assert_eq!((b.field_60_condition.as_deref(), b.field_90), (Some(&cond[..]), 90));
+            assert_eq!(b.subclass_tail, long);
+        }
+    }
+
+    /// The probe tries tails up to 500 bytes.
+    #[test]
+    fn tail_longer_than_the_probe_limit_falls_back() {
+        let decoded = |n: usize| {
+            parse(&table(&[entry(matrix(&[&[plain_buff(5, &vec![0xF7; n])]]))])).entries[0].buff_level_list.is_some()
+        };
+        assert!(decoded(500));
+        assert!(!decoded(501));
+    }
+
+    /// The pre-2.06 pair keeps its own layout, and `field_60` is a key there.
+    #[test]
+    fn legacy_pair_reads_the_condition_key_and_keeps_its_layout() {
+        let b = buff(SkillFormat::WithField58, 5, &le![60u32], &[1, 2]);
+        // The first entry has no buff to probe, the second one does.
+        let data = parse(&legacy(&[entry(matrix(&[])), entry(matrix(&[&[]])), entry(matrix(&[&[b]]))]));
+        assert_eq!((data.format, data.row_indices.is_none()), (SkillFormat::WithField58, true));
+        let b = buffs(&data, 2)[0][0].unwrap();
+        assert_eq!((b.field_58, b.field_60, b.field_60_condition.is_none()), (Some(58), 60, true));
+        assert_eq!(b.subclass_tail, [1, 2]);
+    }
+
+    /// Without `field_58` the 1.04 base does not fit, so the older one is taken.
+    #[test]
+    fn format_without_field_58_is_detected() {
+        let b = buff(SkillFormat::NoField58, 5, &le![60u32], &[1, 2]);
+        let data = parse(&legacy(&[entry(matrix(&[&[b]]))]));
+        assert_eq!(data.format, SkillFormat::NoField58);
+        let b = buffs(&data, 0)[0][0].unwrap();
+        assert_eq!((b.field_56, b.field_58, b.field_60, b.field_136), (56, None, 60, 136));
+
+        // An all-zero base also reads one byte longer, but with no tail behind
+        // it that byte is missing from the fields after the matrix.
+        let mut zero = vec![0u8; 2 + 4 + 4 + 1 + 1 + 3 * 8 + 4 + 4 + 4 + 3 * 4 + 1 + 1 + 4 + 4 + 4 + 5 * 4 + 4 + 1 + 4];
+        zero[1] = 5;
+        let data = parse(&legacy(&[entry(matrix(&[&[zero]]))]));
+        assert_eq!(data.format, SkillFormat::NoField58);
+        assert!(buffs(&data, 0)[0][0].unwrap().subclass_tail.is_empty());
+    }
+
+    /// An all-zero 1.04 base also reads as the older one with one more tail
+    /// byte; where both fit, the modern format wins.
+    #[test]
+    fn format_tie_goes_to_field_58() {
+        let mut zero = buff(SkillFormat::WithField58, 5, &[0; 4], &[]);
+        // Without the texts and list elements, which are not zeros.
+        zero.truncate(zero.len() - 3 - 3 * 4);
+        zero.fill(0);
+        zero[1] = 5;
+        let data = parse(&legacy(&[entry(matrix(&[&[zero]]))]));
+        assert_eq!(data.format, SkillFormat::WithField58);
+        assert!(buffs(&data, 0)[0][0].unwrap().subclass_tail.is_empty());
+    }
+
+    /// The caps on the matrix are inclusive: 100 levels, 200 buffs in one.
+    #[test]
+    fn matrix_is_decoded_up_to_its_caps() {
+        let nulls = |n: usize| vec![vec![1u8]; n];
+        let shape = |m: &[u8]| {
+            let data = parse(&table(&[entry(m.to_vec())]));
+            data.entries[0].buff_level_list.as_ref().map(|l| l.iter().map(Vec::len).collect::<Vec<_>>())
+        };
+        let one = nulls(1);
+        assert_eq!(shape(&matrix(&vec![&one[..]; 100])), Some(vec![1; 100]));
+        assert_eq!(shape(&matrix(&vec![&one[..]; 101])), None);
+        assert_eq!(shape(&matrix(&[&nulls(200)])), Some(vec![200]));
+        assert_eq!(shape(&matrix(&[&nulls(201)])), None);
+    }
+
+    /// Bytecode is probed up to `MAX_INLINE_CONDITION` bytes with its tag, in
+    /// the buff being read and in one behind it.
+    #[test]
+    fn inline_condition_is_probed_up_to_its_limit() {
+        let known = entry(matrix(&[&[plain_buff(5, &[1])]]));
+        let with = |len: usize| {
+            let cond = [&[1u8][..], &vec![9; len - 1]].concat();
+            buff(SkillFormat::InlineCondition, 5, &cond, &[2])
+        };
+        let lengths = |second: Vec<u8>| {
+            let data = parse(&table(&[known.clone(), entry(matrix(&[&[with(3), second]]))]));
+            let levels = data.entries[1].buff_level_list.as_ref()?;
+            Some(levels[0].iter().map(|b| b.body.as_ref().unwrap().field_60_condition.as_ref().unwrap().len()).collect::<Vec<_>>())
+        };
+        assert_eq!(lengths(with(1024)), Some(vec![3, 1024]));
+        assert_eq!(lengths(with(1025)), None);
+    }
+
+    /// With no buff to probe the modern format is the default.
+    #[test]
+    fn format_defaults_to_field_58_without_a_buff() {
+        let null_first = entry(matrix(&[&[vec![1u8]]]));
+        for e in [entry(matrix(&[])), null_first] {
+            assert_eq!(parse(&legacy(&[e])).format, SkillFormat::WithField58);
+        }
+        assert!(parse(&(vec![0, 0], vec![])).entries.is_empty(), "a table without rows");
+    }
+
+    /// Entries written out of key order come back in the header's order, with
+    /// the row index of each row kept.
+    #[test]
+    fn row_indices_and_order_survive_the_round_trip() {
+        let e = entry(matrix(&[]));
+        let (mut body, header) = table_206(&[row(9, "Nine", e.clone()), row(4, "Four", e.clone())], 2, 4);
+        let second = body.len() / 2;
+        body[4..8].copy_from_slice(&31u32.to_le_bytes());
+        body[second + 4..second + 8].copy_from_slice(&30u32.to_le_bytes());
+        let data = parse(&(header, body));
+        assert_eq!(data.entries.iter().map(|e| e.key).collect::<Vec<_>>(), [9, 4]);
+        assert_eq!(data.row_indices, Some(vec![31, 30]));
+    }
+
+    /// An entry without a readable tail names itself in the error.
+    #[test]
+    fn entry_without_a_tail_is_an_error_naming_it() {
+        let good = entry(matrix(&[]));
+        // A decodable matrix and an implausible one, neither with a tail.
+        for m in [matrix(&[]), le![101u32, 0u32]] {
+            let (header, body) = table(&[good.clone(), le![head(), m, vec![0xF7u8; 20]]]);
+            let e = SkillData::parse(&header, &body).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            assert!(e.to_string().starts_with("entry 1 (key=2)"), "{e}");
+        }
+        // Bytes left over behind a tail that reads.
+        let (header, body) = table(&[le![good, 0u8]]);
+        assert_eq!(SkillData::parse(&header, &body).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Shorter than the head, in both layouts.
+        let (header, body) = table(&[le![vec![0u8; 20]]]);
+        assert_eq!(SkillData::parse(&header, &body).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let (header, body) = legacy(&[vec![0u8; 20]]);
+        assert_eq!(SkillData::parse(&header, &body).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn legacy_index_or_name_past_the_body_is_an_error() {
+        let (mut header, body) = legacy(&[entry(matrix(&[]))]);
+        header[6..10].copy_from_slice(&(body.len() as u32 + 1).to_le_bytes());
+        let e = SkillData::parse(&header, &body).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("bad range"), "{e}");
+
+        let (header, mut body) = legacy(&[entry(matrix(&[]))]);
+        body[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let e = SkillData::parse(&header, &body).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(e.to_string().contains("name_bytes"), "{e}");
+    }
+
+    /// `write` refuses data whose parts no longer belong together.
+    #[test]
+    fn write_refuses_inconsistent_data() {
+        let data = parse(&table(&[entry(matrix(&[])), entry(matrix(&[]))]));
+        let refused = |edit: fn(&mut SkillData)| {
+            let mut d = data.clone();
+            edit(&mut d);
+            let e = d.write().unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            e.to_string()
+        };
+        assert!(refused(|d| drop(d.entries.pop())).contains("entries len 1 != index_order len 2"));
+        assert!(refused(|d| d.entries[0].buff_level_list = None).contains("neither"));
+        assert!(refused(|d| d.row_indices = Some(vec![0])).contains("2.06 layout"));
+    }
+
+    /// Unlike `SkillData::parse`, the failure report goes on past a bad entry.
+    #[test]
+    fn failure_report_lists_every_bad_entry() {
+        let (good, bad) = (entry(matrix(&[])), le![head(), 101u32, 0u32, 0u32]);
+        let (header, body) = table(&[bad.clone(), good.clone(), bad.clone()]);
+        let r = probe_entry_failures(&header, &body).unwrap();
+        assert_eq!((r.total, r.failures.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>()), (3, vec![(0, 1), (2, 3)]));
+
+        let (mut header, body) = legacy(&[good]);
+        header[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+        let r = probe_entry_failures(&header, &body).unwrap();
+        assert!(r.failures[0].2.contains("bad range"), "{:?}", r.failures);
+    }
+
+    /// The tail builder agrees with the validator the probe relies on.
+    #[test]
+    fn hand_built_tail_ends_where_the_validator_says() {
+        let t = tail();
+        assert_eq!(post_buff::try_parse_post_buff_end(&t, 0), Some(t.len()));
+    }
 }

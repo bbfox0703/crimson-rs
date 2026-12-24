@@ -342,4 +342,27 @@ mod tests {
         p.write_to(&mut out).unwrap();
         assert_eq!(out, PAVER_1_08_LIVE);
     }
+
+    /// A stamp takes everything from its offset to the end of the slice, DLC
+    /// list included.
+    #[test]
+    fn binary_read_consumes_the_rest_of_the_slice() {
+        let data = [&[0xEE, 0xEE][..], &PAVER_2_04_LIVE].concat();
+        let mut offset = 2;
+        let p = Paver::read_from(&data, &mut offset).unwrap();
+        assert_eq!((p.minor, p.build, offset), (4, 0x3ebe7ee2, data.len()));
+
+        let mut past = data.len() + 1;
+        assert_eq!(Paver::read_from(&data, &mut past).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A DLC list must end at the last byte: one byte more, or one less, is no
+    /// layout this parser knows.
+    #[test]
+    fn dlc_stamp_of_another_length_is_refused() {
+        let longer = [&PAVER_2_04_LIVE[..], &[0]].concat();
+        for data in [&longer[..], &PAVER_2_04_LIVE[..PAVER_2_04_LIVE.len() - 1]] {
+            assert_eq!(Paver::from_bytes(data).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
 }

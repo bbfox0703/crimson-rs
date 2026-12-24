@@ -1419,10 +1419,9 @@ pub unsafe extern "C" fn crimson_iteminfo_get_entry(
 #[cfg(test)]
 mod tests {
     //! Live-install integration tests against the real iteminfo.pabgb.
-    //! Skip cleanly when no Steam install is present. Synthesizing
-    //! `iteminfo.pabgb` from scratch is impractical (each item is
-    //! ~600 B with 100+ fields) so we rely on round-tripping the
-    //! real bytes through PAZ extraction + the C ABI.
+    //! Skip cleanly when no Steam install is present. They take the
+    //! real bytes through PAZ extraction + the C ABI; `synthetic_tests`
+    //! covers the lookups on a hand-built table.
     //!
     //! Coverage for the C ABI's error paths (NULL_ARG, BODY_PARSE on
     //! garbage, OUT_OF_RANGE, NOT_FOUND) uses synthetic inputs that
@@ -2875,5 +2874,465 @@ mod tests {
             unsafe { crimson_iteminfo_lookup_summary(ptr::null(), 0, &mut summary) },
             error::NULL_ARG,
         );
+    }
+}
+
+/// The bridge over a hand-built table; nothing here needs the game.
+#[cfg(test)]
+mod synthetic_tests {
+    use super::*;
+    use crate::item_info::test_rows::{ItemRow, le, numbered};
+    use crate::test_synthetic::{row, table_206};
+    use std::ffi::{CStr, CString};
+    use std::ptr;
+
+    const SWORD: u32 = 1001;
+    const GEM_HIGH: u32 = 902;
+    const GEM_LOW: u32 = 901;
+    const STONE: u32 = 1002;
+    const ARTIFACT_HIGH: u32 = 1004;
+    const ARTIFACT_LOW: u32 = 1003;
+    const MISSING: u32 = 5;
+
+    /// `(body, header)`: a socketed sword with two icons, two gems in
+    /// descending key order, a gem-typed item of another category, and two
+    /// items that link the same mission.
+    fn sample() -> (Vec<u8>, Vec<u8>) {
+        let icon = |hash: u32, states: &[u32]| {
+            let list: Vec<u8> = states.iter().flat_map(|s| s.to_le_bytes()).collect();
+            le![hash, 0u32, 0u8, states.len() as u32, list, 3u8]
+        };
+        // Gems 902 (twice) and 77 on the explicit list; 77 again and 901 as materials.
+        let sockets = le![1u8, 0u16, 3u32, GEM_HIGH, 77u32, GEM_HIGH, 2u32, 77u32, 1u64, GEM_LOW, 2u64, 18u8, 3u8, 1u8];
+        let sword = ItemRow::numbered()
+            .with("cooltime", le![-30i64])
+            .with("respawn_time_seconds", le![86_400i64])
+            .with("item_icon_list", le![2u32, icon(0x1111, &[7, 8]), icon(0x2222, &[])])
+            .with("drop_default_data", sockets);
+        let gem_typed = |category: u16| {
+            ItemRow::plain()
+                .with("item_type", le![74u8])
+                .with("category_info", le![category])
+                .with("unk_pre_gimmick_visual", le![0u32])
+        };
+        let gem = gem_typed(2501);
+        // No socket block, and an icon that is unset.
+        let stone = gem_typed(2500)
+            .with("max_stack_count", le![9_999_999_999u64])
+            .with("item_icon_list", le![1u32, icon(0, &[])]);
+        let artifact = ItemRow::plain().with("look_detail_mission_info", le![4242u32]);
+        table_206(
+            &[
+                row(SWORD.into(), "Test_Sword", sword.bytes()),
+                row(GEM_HIGH.into(), "Test_Gem_High", gem.bytes()),
+                row(GEM_LOW.into(), "Test_Gem_Low", gem.bytes()),
+                row(STONE.into(), "Test_Stone", stone.bytes()),
+                row(ARTIFACT_HIGH.into(), "Test_Artifact_High", artifact.bytes()),
+                row(ARTIFACT_LOW.into(), "Test_Artifact_Low", artifact.bytes()),
+            ],
+            2,
+            4,
+        )
+    }
+
+    struct Handle(*mut CrimsonItemInfoHandle);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { crimson_iteminfo_free(self.0) };
+        }
+    }
+
+    fn load(body: &[u8], header: &[u8]) -> Result<Handle, i32> {
+        let mut h = ptr::null_mut();
+        let rc = unsafe {
+            crimson_iteminfo_load_from_bytes_with_header(body.as_ptr(), body.len(), header.as_ptr(), header.len(), &mut h)
+        };
+        assert_eq!(rc == error::OK, !h.is_null());
+        if rc == error::OK { Ok(Handle(h)) } else { Err(rc) }
+    }
+
+    fn sample_handle() -> Handle {
+        let (body, header) = sample();
+        load(&body, &header).unwrap()
+    }
+
+    /// Run a two-call string getter: the size query, a buffer one byte short,
+    /// then the exact size. Returns the first code that is not
+    /// `BUFFER_TOO_SMALL`, or the string.
+    fn text(get: impl Fn(*mut u8, usize, *mut usize) -> i32) -> Result<String, i32> {
+        let mut need = usize::MAX;
+        let rc = get(ptr::null_mut(), 0, &mut need);
+        if rc != error::BUFFER_TOO_SMALL {
+            assert_eq!(need, 0, "nothing required on {rc}");
+            return Err(rc);
+        }
+        let mut buf = vec![0xAAu8; need];
+        assert_eq!(get(buf.as_mut_ptr(), need - 1, &mut need), error::BUFFER_TOO_SMALL);
+        assert!(buf.iter().all(|&b| b == 0xAA), "a short buffer is left alone");
+        assert_eq!(get(buf.as_mut_ptr(), buf.len(), &mut need), error::OK);
+        assert_eq!((need, buf.pop()), (buf.len() + 1, Some(0)));
+        Ok(String::from_utf8(buf).unwrap())
+    }
+
+    fn name(h: &Handle, key: u32) -> Result<String, i32> {
+        text(|b, n, need| unsafe { crimson_iteminfo_lookup_string_key(h.0, key, b, n, need) })
+    }
+
+    fn entry(h: &Handle, idx: u32) -> (u32, Result<String, i32>) {
+        let key = std::cell::Cell::new(u32::MAX);
+        let s = text(|b, n, need| unsafe { crimson_iteminfo_get_entry(h.0, idx, key.as_ptr(), b, n, need) });
+        (key.get(), s)
+    }
+
+    fn count(h: &Handle) -> u32 {
+        let mut n = u32::MAX;
+        assert_eq!(unsafe { crimson_iteminfo_entry_count(h.0, &mut n) }, error::OK);
+        n
+    }
+
+    /// Call a `(handle, key, *out)` getter with `out` preset to `init`.
+    fn get<T: Copy>(
+        f: unsafe extern "C" fn(*const CrimsonItemInfoHandle, u32, *mut T) -> i32,
+        h: &Handle,
+        key: u32,
+        init: T,
+    ) -> (i32, T) {
+        let mut out = init;
+        let rc = unsafe { f(h.0, key, &mut out) };
+        (rc, out)
+    }
+
+    #[test]
+    fn names_and_enumeration_follow_the_header() {
+        let h = sample_handle();
+        assert_eq!(count(&h), 6);
+        let expected = [
+            (SWORD, "Test_Sword"),
+            (GEM_HIGH, "Test_Gem_High"),
+            (GEM_LOW, "Test_Gem_Low"),
+            (STONE, "Test_Stone"),
+            (ARTIFACT_HIGH, "Test_Artifact_High"),
+            (ARTIFACT_LOW, "Test_Artifact_Low"),
+        ];
+        for (i, (key, n)) in expected.into_iter().enumerate() {
+            assert_eq!(entry(&h, i as u32), (key, Ok(n.to_owned())));
+            assert_eq!(name(&h, key).as_deref(), Ok(n));
+        }
+        assert_eq!(entry(&h, 6), (0, Err(error::OUT_OF_RANGE)));
+        assert_eq!(name(&h, MISSING), Err(error::NOT_FOUND));
+    }
+
+    #[test]
+    fn max_stack_is_the_full_u64() {
+        let h = sample_handle();
+        assert_eq!(get(crimson_iteminfo_lookup_max_stack, &h, STONE, 9), (error::OK, 9_999_999_999));
+        assert_eq!(get(crimson_iteminfo_lookup_max_stack, &h, MISSING, 9), (error::NOT_FOUND, 0));
+    }
+
+    /// Without the header the rows still load, nameless; so does an empty
+    /// header, which means the same.
+    #[test]
+    fn body_without_header_loads_nameless_rows() {
+        let (body, _) = sample();
+        let mut h = ptr::null_mut();
+        let rc = unsafe { crimson_iteminfo_load_from_bytes(body.as_ptr(), body.len(), &mut h) };
+        assert_eq!(rc, error::OK);
+        for h in [Handle(h), load(&body, &[]).unwrap()] {
+            assert_eq!(count(&h), 6);
+            assert_eq!(name(&h, SWORD), Err(error::NOT_FOUND));
+            assert_eq!(entry(&h, 0), (SWORD, Ok(String::new())));
+            assert_eq!(get(crimson_iteminfo_lookup_max_stack, &h, STONE, 0), (error::OK, 9_999_999_999));
+        }
+    }
+
+    #[test]
+    fn empty_input_is_an_empty_table() {
+        for with_header in [false, true] {
+            let mut h = ptr::null_mut();
+            let rc = unsafe {
+                if with_header {
+                    crimson_iteminfo_load_from_bytes_with_header(ptr::null(), 0, ptr::null(), 0, &mut h)
+                } else {
+                    crimson_iteminfo_load_from_bytes(ptr::null(), 0, &mut h)
+                }
+            };
+            assert_eq!(rc, error::OK);
+            assert_eq!(count(&Handle(h)), 0);
+        }
+    }
+
+    #[test]
+    fn header_that_does_not_match_is_a_parse_error() {
+        let (body, header) = sample();
+        assert_eq!(load(&body, &header[1..]).err(), Some(error::BODY_PARSE));
+        assert_eq!(load(&body[..body.len() - 1], &header).err(), Some(error::BODY_PARSE));
+    }
+
+    /// The file loader takes the names from the header beside the body, and
+    /// goes without them when there is none.
+    #[test]
+    fn file_loader_reads_the_header_beside_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iteminfo.staticinfobody");
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let load_file = |p: &CStr| {
+            let mut h = ptr::null_mut();
+            let rc = unsafe { crimson_iteminfo_load_from_file(p.as_ptr(), &mut h) };
+            assert_eq!(rc == error::OK, !h.is_null());
+            if rc == error::OK { Ok(Handle(h)) } else { Err(rc) }
+        };
+        let (body, header) = sample();
+        std::fs::write(&path, &body).unwrap();
+        assert_eq!(name(&load_file(&c_path).unwrap(), SWORD), Err(error::NOT_FOUND));
+
+        let beside = dir.path().join("iteminfo.staticinfoheader");
+        std::fs::write(&beside, &header).unwrap();
+        assert_eq!(name(&load_file(&c_path).unwrap(), SWORD).as_deref(), Ok("Test_Sword"));
+
+        std::fs::write(&path, &body[1..]).unwrap();
+        assert_eq!(load_file(&c_path).err(), Some(error::BODY_PARSE));
+
+        // A header that exists but cannot be read is an error, not "no names".
+        std::fs::remove_file(&beside).unwrap();
+        std::fs::create_dir(&beside).unwrap();
+        assert_eq!(load_file(&c_path).err(), Some(error::IO));
+
+        assert_eq!(load_file(c"\xFF\xFE").err(), Some(error::INVALID_PATH));
+    }
+
+    /// Every scalar getter and the summary return the field of the same name.
+    #[test]
+    fn scalar_getters_and_summary_return_their_own_field() {
+        let h = sample_handle();
+        let mut s = unsafe { std::mem::zeroed::<CrimsonItemInfoSummary>() };
+        assert_eq!(unsafe { crimson_iteminfo_lookup_summary(h.0, SWORD, &mut s) }, error::OK);
+        macro_rules! check {
+            ($($getter:ident => $field:ident = $want:expr),* $(,)?) => {$(
+                let want = $want as i64;
+                let (rc, got) = get($getter, &h, SWORD, 0);
+                assert_eq!((rc, got as i64), (error::OK, want), stringify!($getter));
+                assert_eq!(s.$field as i64, want, stringify!($field));
+                // An unknown key leaves the output alone.
+                assert_eq!(get($getter, &h, MISSING, 0x5A), (error::NOT_FOUND, 0x5A), stringify!($getter));
+                assert_eq!(unsafe { $getter(h.0, SWORD, ptr::null_mut()) }, error::NULL_ARG);
+                assert_eq!(unsafe { $getter(ptr::null(), SWORD, &mut 0) }, error::NULL_ARG);
+            )*};
+        }
+        check!(
+            crimson_iteminfo_lookup_item_type => item_type = numbered("item_type"),
+            crimson_iteminfo_lookup_item_tier => item_tier = numbered("item_tier"),
+            // The table has no such field; the slot reads 0.
+            crimson_iteminfo_lookup_quick_slot_index => quick_slot_index = 0,
+            crimson_iteminfo_lookup_item_charge_type => item_charge_type = numbered("item_charge_type"),
+            crimson_iteminfo_lookup_usable_alert_type => usable_alert_type = numbered("usable_alert_type"),
+            crimson_iteminfo_lookup_knowledge_obtain_type => knowledge_obtain_type = numbered("knowledge_obtain_type"),
+            crimson_iteminfo_lookup_apply_drop_stat_type => apply_drop_stat_type = numbered("apply_drop_stat_type"),
+            crimson_iteminfo_lookup_category_info => category_info = numbered("category_info"),
+            // The plain row's slot 0.
+            crimson_iteminfo_lookup_inventory_info => inventory_info = 2,
+            crimson_iteminfo_lookup_max_endurance => max_endurance = numbered("max_endurance"),
+            crimson_iteminfo_lookup_minimum_extract_enchant_level
+                => minimum_extract_enchant_level = numbered("minimum_extract_enchant_level"),
+            crimson_iteminfo_lookup_equip_type_info => equip_type_info = numbered("equip_type_info"),
+            crimson_iteminfo_lookup_equipable_hash => equipable_hash = numbered("equipable_hash"),
+            crimson_iteminfo_lookup_equipable_level => equipable_level = numbered("equipable_level"),
+            crimson_iteminfo_lookup_knowledge_info => knowledge_info = numbered("knowledge_info"),
+            crimson_iteminfo_lookup_material_key => material_key = numbered("material_key"),
+            crimson_iteminfo_lookup_gimmick_info => gimmick_info = numbered("gimmick_info"),
+            crimson_iteminfo_lookup_cooltime => cooltime = -30,
+            crimson_iteminfo_lookup_respawn_time_seconds => respawn_time_seconds = 86_400,
+        );
+        assert_eq!((s.key, s.icon_path_hash, s._reserved), (SWORD, 0x1111, 0));
+        assert_eq!(s.max_stack_count, numbered("max_stack_count"));
+        assert_eq!(get(crimson_iteminfo_lookup_flags, &h, SWORD, 0), (error::OK, s.flags));
+        assert_eq!(get(crimson_iteminfo_lookup_flags, &h, MISSING, 9), (error::NOT_FOUND, 9));
+
+        let before = s;
+        assert_eq!(unsafe { crimson_iteminfo_lookup_summary(h.0, MISSING, &mut s) }, error::NOT_FOUND);
+        assert_eq!((s.key, s.cooltime), (before.key, before.cooltime), "NOT_FOUND leaves the struct alone");
+        assert_eq!(unsafe { crimson_iteminfo_lookup_summary(h.0, SWORD, ptr::null_mut()) }, error::NULL_ARG);
+    }
+
+    /// Each flag bit belongs to one field, at the position the C# enum mirrors.
+    #[test]
+    fn each_flag_bit_reports_one_field() {
+        const BITS: [&str; 28] = [
+            "is_blocked",
+            "is_dyeable",
+            "is_destroy_when_broken",
+            "is_housing_only",
+            "is_equip_quick_slot_visible",
+            "item_importance_kind",
+            "is_shield_item",
+            "is_tower_shield_item",
+            "is_wild",
+            "hide_from_inventory_on_pop_item",
+            "discardable",
+            "is_register_trade_market",
+            "is_editor_usable",
+            "is_editable_grime",
+            "use_immediately",
+            "apply_max_stack_cap",
+            "is_blocked_store_sell",
+            "is_preorder_item",
+            "is_has_item_use_data_inventory_buff",
+            "is_preserved_on_extract",
+            "enable_alert_system_to_ui",
+            "is_save_game_data_at_use_item",
+            "is_logout_at_use_item",
+            "enable_equip_in_clone_actor",
+            "can_disassemble",
+            "is_all_gimmick_sealable",
+            "delete_by_gimmick_unlock",
+            "use_drop_set_target",
+        ];
+        let names: Vec<String> = BITS.iter().map(|b| format!("Item_{b}")).collect();
+        let mut rows = Vec::new();
+        for (i, field) in BITS.into_iter().enumerate() {
+            // The importance byte is the one that counts when it is 0.
+            let v = if field == "item_importance_kind" { 0u8 } else { 1 };
+            rows.push(row(i as u64, &names[i], ItemRow::plain().with(field, le![v]).bytes()));
+        }
+        // Not flags: neither the rare importance 1 nor the bytes without a bit.
+        let mut none = ItemRow::plain().with("item_importance_kind", le![1u8]);
+        for field in ["unk_post_discardable", "is_packed_in_vehicle", "unk_pre_packed_item_flag", "use_map_icon_alert"] {
+            none = none.with(field, le![1u8]);
+        }
+        rows.push(row(100, "Item_None", none.bytes()));
+        let (body, header) = table_206(&rows, 2, 4);
+        let h = load(&body, &header).unwrap();
+        for (i, field) in BITS.iter().enumerate() {
+            assert_eq!(get(crimson_iteminfo_lookup_flags, &h, i as u32, 0), (error::OK, 1 << i), "{field}");
+        }
+        assert_eq!(get(crimson_iteminfo_lookup_flags, &h, 100, 9), (error::OK, 0));
+    }
+
+    #[test]
+    fn icons_come_in_list_order_and_an_unset_icon_is_not_found() {
+        let h = sample_handle();
+        let hash = |key| get(crimson_iteminfo_lookup_icon_path_hash, &h, key, 9);
+        let count = |key| get(crimson_iteminfo_icon_count, &h, key, 9);
+        let at = |key, idx| {
+            let (mut hash, mut states) = (9, 9);
+            let rc = unsafe { crimson_iteminfo_icon_at(h.0, key, idx, &mut hash, &mut states) };
+            (rc, hash, states)
+        };
+        assert_eq!((hash(SWORD), count(SWORD)), ((error::OK, 0x1111), (error::OK, 2)));
+        assert_eq!((at(SWORD, 0), at(SWORD, 1)), ((error::OK, 0x1111, 2), (error::OK, 0x2222, 0)));
+        // Listed with hash 0: the list has it, the first-icon lookup does not.
+        assert_eq!((hash(STONE), count(STONE), at(STONE, 0)), ((error::NOT_FOUND, 0), (error::OK, 1), (error::OK, 0, 0)));
+        assert_eq!((hash(GEM_LOW), count(GEM_LOW)), ((error::NOT_FOUND, 0), (error::OK, 0)));
+        assert_eq!(hash(MISSING), (error::NOT_FOUND, 0));
+    }
+
+    /// Two items link one mission: the reverse lookup gives the lower key.
+    #[test]
+    fn mission_links_work_both_ways() {
+        let h = sample_handle();
+        let mission = |key| get(crimson_iteminfo_lookup_look_detail_mission_info, &h, key, 9);
+        let artifact = |key| get(crimson_iteminfo_lookup_artifact_for_mission, &h, key, 9);
+        assert_eq!((mission(ARTIFACT_LOW), mission(ARTIFACT_HIGH)), ((error::OK, 4242), (error::OK, 4242)));
+        assert_eq!(mission(STONE), (error::NOT_FOUND, 0), "no link is not mission 0");
+        assert_eq!(mission(MISSING), (error::NOT_FOUND, 0));
+        assert_eq!(artifact(4242), (error::OK, ARTIFACT_LOW));
+        assert_eq!((artifact(0), artifact(4243)), ((error::NOT_FOUND, 0), (error::NOT_FOUND, 0)));
+    }
+
+    /// The allowed gems are the explicit list, then the materials it lacks.
+    #[test]
+    fn sockets_report_caps_and_the_merged_gem_list() {
+        let h = sample_handle();
+        let caps = |key| {
+            let (mut used, mut valid) = (9, 9);
+            let rc = unsafe { crimson_iteminfo_lookup_socket_caps(h.0, key, &mut used, &mut valid) };
+            (rc, used, valid)
+        };
+        assert_eq!(caps(SWORD), (error::OK, 1, 3));
+        assert_eq!(caps(STONE), (error::OK, 0, 0), "an item without sockets is still found");
+        assert_eq!(caps(MISSING), (error::NOT_FOUND, 0, 0));
+
+        let gems = |key| get(crimson_iteminfo_socket_allowed_gem_count, &h, key, 9);
+        let gem_at = |key, idx| {
+            let mut gem = 9;
+            let rc = unsafe { crimson_iteminfo_socket_allowed_gem_at(h.0, key, idx, &mut gem) };
+            (rc, gem)
+        };
+        assert_eq!(gems(SWORD), (error::OK, 3));
+        let list: Vec<_> = (0..4).map(|i| gem_at(SWORD, i)).collect();
+        assert_eq!(list, [(error::OK, GEM_HIGH), (error::OK, 77), (error::OK, GEM_LOW), (error::OUT_OF_RANGE, 0)]);
+        assert_eq!((gems(STONE), gem_at(STONE, 0)), ((error::OK, 0), (error::OUT_OF_RANGE, 0)));
+        assert_eq!((gems(MISSING), gem_at(MISSING, 0)), ((error::NOT_FOUND, 0), (error::NOT_FOUND, 0)));
+
+        let allows = |key, gem| {
+            let mut allowed = 9;
+            let rc = unsafe { crimson_iteminfo_socket_allows_gem(h.0, key, gem, &mut allowed) };
+            (rc, allowed)
+        };
+        assert_eq!((allows(SWORD, GEM_LOW), allows(SWORD, STONE)), ((error::OK, 1), (error::OK, 0)));
+        assert_eq!((allows(STONE, GEM_LOW), allows(MISSING, GEM_LOW)), ((error::OK, 0), (error::NOT_FOUND, 0)));
+    }
+
+    /// Item type 74 alone is not a gem; the set comes sorted by key.
+    #[test]
+    fn canonical_gems_need_type_and_category_and_come_sorted() {
+        let h = sample_handle();
+        let mut n = 9;
+        assert_eq!(unsafe { crimson_iteminfo_canonical_gem_count(h.0, &mut n) }, error::OK);
+        assert_eq!(n, 2);
+        let at = |idx| get(crimson_iteminfo_canonical_gem_at, &h, idx, 9);
+        assert_eq!([at(0), at(1), at(2)], [(error::OK, GEM_LOW), (error::OK, GEM_HIGH), (error::OUT_OF_RANGE, 0)]);
+    }
+
+    /// Null pointers and a null buffer with a length are refused everywhere.
+    #[test]
+    fn null_pointers_are_refused() {
+        let h = sample_handle();
+        let (nh, h) = (ptr::null::<CrimsonItemInfoHandle>(), h.0 as *const _);
+        let (mut a, mut b, mut c, mut d, mut need) = (0u32, 0u8, 0u8, 0u64, 0usize);
+        let (nu32, nu8) = (ptr::null_mut::<u32>(), ptr::null_mut::<u8>());
+        let mut out = ptr::null_mut();
+        let one = [0u8; 1];
+        let codes = unsafe {
+            [
+                crimson_iteminfo_load_from_file(ptr::null(), &mut out),
+                crimson_iteminfo_load_from_file(c"x".as_ptr(), ptr::null_mut()),
+                crimson_iteminfo_load_from_bytes_with_header(one.as_ptr(), 1, one.as_ptr(), 1, ptr::null_mut()),
+                crimson_iteminfo_load_from_bytes_with_header(ptr::null(), 1, one.as_ptr(), 1, &mut out),
+                crimson_iteminfo_load_from_bytes_with_header(one.as_ptr(), 1, ptr::null(), 1, &mut out),
+                crimson_iteminfo_entry_count(h, nu32),
+                crimson_iteminfo_lookup_string_key(h, SWORD, nu8, 4, &mut need),
+                crimson_iteminfo_lookup_string_key(h, SWORD, nu8, 0, ptr::null_mut()),
+                crimson_iteminfo_get_entry(nh, 0, &mut a, nu8, 0, &mut need),
+                crimson_iteminfo_get_entry(h, 0, nu32, nu8, 0, &mut need),
+                crimson_iteminfo_get_entry(h, 0, &mut a, nu8, 0, ptr::null_mut()),
+                crimson_iteminfo_get_entry(h, 0, &mut a, nu8, 4, &mut need),
+                crimson_iteminfo_lookup_icon_path_hash(nh, SWORD, &mut a),
+                crimson_iteminfo_lookup_icon_path_hash(h, SWORD, nu32),
+                crimson_iteminfo_lookup_max_stack(nh, SWORD, &mut d),
+                crimson_iteminfo_lookup_max_stack(h, SWORD, ptr::null_mut()),
+                crimson_iteminfo_lookup_look_detail_mission_info(nh, SWORD, &mut a),
+                crimson_iteminfo_lookup_look_detail_mission_info(h, SWORD, nu32),
+                crimson_iteminfo_lookup_artifact_for_mission(nh, 1, &mut a),
+                crimson_iteminfo_lookup_artifact_for_mission(h, 1, nu32),
+                crimson_iteminfo_lookup_socket_caps(nh, SWORD, &mut b, &mut c),
+                crimson_iteminfo_lookup_socket_caps(h, SWORD, nu8, &mut c),
+                crimson_iteminfo_lookup_socket_caps(h, SWORD, &mut b, nu8),
+                crimson_iteminfo_socket_allows_gem(nh, SWORD, 1, &mut b),
+                crimson_iteminfo_socket_allows_gem(h, SWORD, 1, nu8),
+                crimson_iteminfo_socket_allowed_gem_count(nh, SWORD, &mut a),
+                crimson_iteminfo_socket_allowed_gem_count(h, SWORD, nu32),
+                crimson_iteminfo_socket_allowed_gem_at(nh, SWORD, 0, &mut a),
+                crimson_iteminfo_socket_allowed_gem_at(h, SWORD, 0, nu32),
+                crimson_iteminfo_canonical_gem_count(nh, &mut a),
+                crimson_iteminfo_canonical_gem_count(h, nu32),
+                crimson_iteminfo_canonical_gem_at(nh, 0, &mut a),
+                crimson_iteminfo_canonical_gem_at(h, 0, nu32),
+                crimson_iteminfo_lookup_flags(h, SWORD, nu32),
+            ]
+        };
+        for (i, rc) in codes.into_iter().enumerate() {
+            assert_eq!(rc, error::NULL_ARG, "call {i}");
+        }
+        unsafe { crimson_iteminfo_free(ptr::null_mut()) };
     }
 }

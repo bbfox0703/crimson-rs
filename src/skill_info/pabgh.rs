@@ -143,5 +143,21 @@ mod tests {
         assert_eq!(ranges[1], (800, 1000)); // c -> last on disk
         assert_eq!(ranges[2], (200, 800)); // b -> next is c
     }
-}
 
+    /// Bytes after the listed entries are refused, not dropped.
+    #[test]
+    fn pabgh_rejects_trailing_bytes() {
+        let mut b = write_pabgh(&[SkillIndexEntry { key: 1, offset: 0 }]).unwrap();
+        b.push(0);
+        assert_eq!(parse_pabgh(&b).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// The count is a u16: 65,535 entries fit and one more does not.
+    #[test]
+    fn pabgh_refuses_more_entries_than_its_count_holds() {
+        let mut e = vec![SkillIndexEntry { key: 1, offset: 0 }; 65_535];
+        assert_eq!(write_pabgh(&e).unwrap()[..2], [0xFF, 0xFF]);
+        e.push(e[0]);
+        assert_eq!(write_pabgh(&e).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+}

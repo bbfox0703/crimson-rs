@@ -512,4 +512,208 @@ mod tests {
         assert!(PackMetaFile::from_raw(raw(0x05)).is_err(), "compression 5");
         assert!(PackMetaFile::from_raw(raw(0x40)).is_err(), "crypto 4");
     }
+
+    /// The parts of a PAMT, written out field by field.
+    struct Parts {
+        unknown0: u16,
+        chunks: Vec<[u32; 3]>,
+        dir_trie: Vec<u8>,
+        file_trie: Vec<u8>,
+        /// Name checksum, name offset, first file, file count.
+        dirs: Vec<(u32, i32, u32, u32)>,
+        /// Name offset, chunk offset, packed size, size; chunk id, flags,
+        /// extension index.
+        files: Vec<([u32; 4], u16, u8, u8)>,
+        extensions: Option<Vec<u8>>,
+    }
+
+    const KEY_INFO: [u8; 4] = [50, 2, 14, 97];
+
+    fn with_header(unknown0: u16, chunk_count: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = checksum::calculate_checksum(body).to_le_bytes().to_vec();
+        out.extend(chunk_count.to_le_bytes());
+        out.extend(unknown0.to_le_bytes());
+        out.extend(KEY_INFO);
+        out.extend(body);
+        out
+    }
+
+    impl Parts {
+        fn body(&self) -> Vec<u8> {
+            let counted = |b: &[u8]| [&(b.len() as u32).to_le_bytes(), b].concat();
+            let mut out: Vec<u8> = self.chunks.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            out.extend(counted(&self.dir_trie));
+            out.extend(counted(&self.file_trie));
+            out.extend((self.dirs.len() as u32).to_le_bytes());
+            for (sum, name, first, count) in &self.dirs {
+                out.extend(sum.to_le_bytes());
+                out.extend(name.to_le_bytes());
+                out.extend(first.to_le_bytes());
+                out.extend(count.to_le_bytes());
+            }
+            out.extend((self.files.len() as u32).to_le_bytes());
+            for (words, chunk, flags, extension) in &self.files {
+                out.extend(words.iter().flat_map(|v| v.to_le_bytes()));
+                out.extend(chunk.to_le_bytes());
+                out.extend([*flags, *extension]);
+            }
+            if let Some(e) = &self.extensions {
+                out.extend(counted(e));
+            }
+            out
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            with_header(self.unknown0, self.chunks.len() as u16, &self.body())
+        }
+    }
+
+    /// Two chunks and two directories, `ui` with two files and `ui/map` with
+    /// one, in the 2.04 layout: relative parents and an extension table.
+    fn parts_204() -> Parts {
+        Parts {
+            unknown0: 0,
+            chunks: vec![[0, 0xAAAA, 100], [7, 0xBBBB, 50]],
+            dir_trie: b"\x00\x02ui\x04\x04/map".to_vec(),
+            file_trie: b"\x00\x04icon\x06\x02_b\x00\x04tile".to_vec(),
+            dirs: vec![
+                (checksum::calculate_checksum(b"ui"), 0, 0, 2),
+                (checksum::calculate_checksum(b"ui/map"), 4, 2, 1),
+            ],
+            files: vec![([0, 0, 40, 90], 0, 0x32, 1), ([6, 40, 60, 60], 0, 0x00, 0), ([10, 0, 50, 80], 7, 0x31, 2)],
+            extensions: Some(b"\0.xml\0.dds\0".to_vec()),
+        }
+    }
+
+    /// The same content in the layout through 2.03: absolute `i32` parents, and
+    /// names that carry their extension.
+    fn parts_203() -> Parts {
+        let node = |parent: i32, text: &str| [&parent.to_le_bytes(), &[text.len() as u8][..], text.as_bytes()].concat();
+        let mut p = parts_204();
+        p.dir_trie = [node(-1, "ui"), node(0, "/map")].concat();
+        p.dirs[1].1 = 7;
+        p.file_trie = [node(-1, "icon"), node(0, ".xml"), node(0, "_b"), node(-1, "tile.dds")].concat();
+        for (file, name) in p.files.iter_mut().zip([9, 18, 25]) {
+            file.0[0] = name;
+            file.3 = 0;
+        }
+        p.extensions = None;
+        p
+    }
+
+    /// Both layouts resolve to the same directories and files, and write back
+    /// byte for byte.
+    #[test]
+    fn both_layouts_resolve_names_and_round_trip() {
+        for parts in [parts_204(), parts_203()] {
+            let data = parts.bytes();
+            let stored = u32::from_le_bytes(data[..4].try_into().unwrap());
+            let pamt = PackMeta::parse(&data, Some(stored)).unwrap();
+            assert_eq!(pamt.header.encrypt_info.unknown0, 50);
+            assert_eq!(pamt.header.encrypt_info.encrypt_info, [2, 14, 97]);
+            let names: Vec<_> = pamt
+                .directories
+                .iter()
+                .map(|d| (d.path.as_str(), d.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()))
+                .collect();
+            assert_eq!(names, [("ui", vec!["icon.xml", "icon_b"]), ("ui/map", vec!["tile.dds"])]);
+            let tile = &pamt.directories[1].files[0].file;
+            assert_eq!((tile.chunk_id, tile.chunk_offset, tile.compressed_size, tile.uncompressed_size), (7, 0, 50, 80));
+            assert!(tile.is_partial);
+            assert_eq!(pamt.extensions_buffer, parts.extensions);
+            assert_eq!(pamt.to_bytes().unwrap(), data);
+            assert_eq!(pamt.to_bytes_with_checksum().unwrap(), data);
+        }
+    }
+
+    /// An edit makes the stored checksum stale; the checksumming writer covers
+    /// the edited bytes and the result parses with the edit in it.
+    #[test]
+    fn edited_pamt_needs_the_checksumming_writer() {
+        let mut pamt = PackMeta::parse(&parts_204().bytes(), None).unwrap();
+        pamt.raw_files[0].uncompressed_size = 91;
+        assert!(PackMeta::parse(&pamt.to_bytes().unwrap(), None).is_err());
+        let edited = PackMeta::parse(&pamt.to_bytes_with_checksum().unwrap(), None).unwrap();
+        assert_eq!(edited.directories[0].files[0].file.uncompressed_size, 91);
+    }
+
+    /// The low nibble names the compression (1 being partial compression) and
+    /// the high one the cipher.
+    #[test]
+    fn file_flags_decode() {
+        let compressions = [
+            (Compression::None, false),
+            (Compression::None, true),
+            (Compression::Lz4, false),
+            (Compression::Zlib, false),
+            (Compression::QuickLz, false),
+        ];
+        let ciphers = [CryptoType::None, CryptoType::Ice, CryptoType::Aes, CryptoType::ChaCha20];
+        for (c, (compression, partial)) in (0u8..).zip(compressions) {
+            for (k, crypto) in (0u8..).zip(ciphers) {
+                let f = PackMetaFile::from_raw(raw(k << 4 | c)).unwrap();
+                assert_eq!((f.compression, f.is_partial, f.crypto), (compression, partial, crypto), "{:#04x}", f.flags);
+            }
+        }
+    }
+
+    /// Every check on a PAMT that is intact as far as its checksum goes, named
+    /// by the message it gives.
+    #[test]
+    fn inconsistent_pamt_is_refused() {
+        type Edit = fn(&mut Parts);
+        let cases: [(&str, Edit); 11] = [
+            ("unknown0 expected 0, got 3", |p| p.unknown0 = 3),
+            ("checksum mismatch for 'ui/map'", |p| p.dirs[1].0 ^= 1),
+            ("file range 2..4 exceeds file count 3", |p| p.dirs[1].3 = 2),
+            ("extension_index 3 exceeds the 3 table entries", |p| p.files[0].3 = 3),
+            ("unknown chunk_id 5", |p| p.files[2].1 = 5),
+            ("offset 41 + size 60 > chunk size 100", |p| p.files[1].0[1] = 41),
+            // The sum wraps to 59 in 32 bits.
+            ("offset 4294967295 + size 60 > chunk size 100", |p| p.files[1].0[1] = u32::MAX),
+            ("unknown PAMT file flags 0x05", |p| p.files[0].2 = 5),
+            ("not NUL-terminated", |p| p.extensions = Some(b"\0.xml\0.dds".to_vec())),
+            ("invalid utf-8", |p| p.extensions = Some(b"\0.x\xFF\0.dds\0".to_vec())),
+            ("trie offset 99 out of bounds", |p| p.dirs[0].1 = 99),
+        ];
+        for (needle, edit) in cases {
+            let mut parts = parts_204();
+            edit(&mut parts);
+            let err = PackMeta::parse(&parts.bytes(), None).unwrap_err();
+            assert!(err.to_string().contains(needle), "{err} should mention {needle:?}");
+        }
+
+        let mut long = parts_204().body();
+        long.extend([0, 0]);
+        let err = PackMeta::parse(&with_header(0, 2, &long), None).unwrap_err();
+        assert!(err.to_string().contains("2 trailing bytes"), "{err}");
+    }
+
+    /// The body must match the header's checksum, and the PAPGT's when the
+    /// caller has one.
+    #[test]
+    fn checksums_are_verified() {
+        let mut data = parts_204().bytes();
+        let stored = u32::from_le_bytes(data[..4].try_into().unwrap());
+        let err = PackMeta::parse(&data, Some(stored ^ 1)).unwrap_err();
+        assert!(err.to_string().contains("Checksum mismatch"), "{err}");
+        *data.last_mut().unwrap() ^= 1;
+        let err = PackMeta::parse(&data, None).unwrap_err();
+        assert!(err.to_string().contains("Checksum mismatch"), "{err}");
+    }
+
+    /// A body cut at any length is an error even when its checksum is right.
+    #[test]
+    fn truncated_pamt_is_an_error_at_every_length() {
+        for parts in [parts_204(), parts_203()] {
+            let body = parts.body();
+            for cut in 0..body.len() {
+                assert!(PackMeta::parse(&with_header(0, 2, &body[..cut]), None).is_err(), "cut at {cut}");
+            }
+            let data = parts.bytes();
+            for cut in 0..12 {
+                assert!(PackMeta::parse(&data[..cut], None).is_err(), "header cut at {cut}");
+            }
+        }
+    }
 }

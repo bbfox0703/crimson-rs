@@ -540,3 +540,84 @@ mod scalar_from_bytes_tests {
     }
 }
 
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    /// The tag follows the type name and size the decode heuristic documents:
+    /// `float*` and `int*` by size, composites by name, the rest unsigned, and
+    /// odd sizes raw.
+    #[test]
+    fn scalar_tags_follow_type_name_and_size() {
+        for (type_name, size, tag) in [
+            ("bool", 1, "bool"),
+            ("Bool", 1, "bool"),
+            ("uint8_t", 1, "u8"),
+            ("InventoryKey", 2, "u16"),
+            ("ItemKey", 4, "u32"),
+            ("uint64_t", 8, "u64"),
+            ("int8_t", 1, "i8"),
+            ("int16_t", 2, "i16"),
+            ("int32_t", 4, "i32"),
+            ("int64_t", 8, "i64"),
+            ("float", 4, "f32"),
+            ("float", 8, "f64"),
+            ("float3", 12, "f32x3"),
+            ("float4", 16, "f32x4"),
+            ("Quaternion", 16, "f32x4"),
+            ("uint4", 16, "u32x4"),
+            ("Transform", 40, "bytes"),
+            ("int24_t", 3, "bytes"),
+            // A composite name of another size is not that composite.
+            ("float3", 4, "f32"),
+            ("bool", 4, "u32"),
+        ] {
+            assert_eq!(scalar_tag(type_name, size), tag, "{type_name} of {size}");
+        }
+    }
+
+    /// A field's tag comes from its schema type whether or not it is present,
+    /// and only fixed-size scalars have one.
+    #[test]
+    fn field_tag_exists_for_scalars_only() {
+        let field = |meta_kind, meta_size, value| DecodedField {
+            field_index: 0,
+            name: "_x".into(),
+            type_name: "float".into(),
+            meta_kind,
+            meta_size,
+            meta_aux: 0,
+            present: !matches!(value, FieldValue::None),
+            absent_marker: false,
+            kind: FieldKind::Absent,
+            value,
+            start: 0,
+            end: 0,
+            note: String::new(),
+        };
+        assert_eq!(field(0, 4, FieldValue::Scalar(ScalarValue::F32(1.0))).scalar_tag(), Some("f32"));
+        assert_eq!(field(2, 4, FieldValue::None).scalar_tag(), Some("f32"));
+        assert_eq!(field(0, 0, FieldValue::None).scalar_tag(), None);
+        for kind in [1, 3, 4, 5, 6, 7] {
+            assert_eq!(field(kind, 4, FieldValue::None).scalar_tag(), None, "kind {kind}");
+        }
+    }
+
+    /// The kind names consumers match on.
+    #[test]
+    fn field_kind_names_are_stable() {
+        let names = [
+            (FieldKind::Absent, "absent"),
+            (FieldKind::FixedPrefix, "fixed_prefix"),
+            (FieldKind::FixedSuffix, "fixed_suffix"),
+            (FieldKind::InlineBytes, "inline_bytes"),
+            (FieldKind::DynamicArray, "dynamic_array"),
+            (FieldKind::ObjectLocator, "object_locator"),
+            (FieldKind::ObjectList, "object_list"),
+            (FieldKind::Unknown, "unknown"),
+        ];
+        for (kind, name) in names {
+            assert_eq!(kind.as_str(), name);
+        }
+    }
+}

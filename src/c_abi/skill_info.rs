@@ -303,10 +303,9 @@ pub unsafe extern "C" fn crimson_skillinfo_get_entry(
 mod tests {
     //! Live-install integration tests against the real `skill.pabgb` +
     //! `skill.pabgh` pair. Skip cleanly when no Steam install is present.
-    //! Synthesizing skill bytes from scratch is impractical (the buff
-    //! tail-size probe needs realistic type_id values across the full
-    //! 0..=119 range) so we rely on round-tripping the real bytes through
-    //! PAZ extraction + the C ABI.
+    //! They take the real bytes through PAZ extraction + the C ABI, with
+    //! the type_id values the game uses; `synthetic_tests` covers the
+    //! lookups on a hand-built pair.
     //!
     //! Coverage for the C ABI's error paths (NULL_ARG, BODY_PARSE on
     //! garbage, OUT_OF_RANGE, NOT_FOUND) uses synthetic inputs that
@@ -583,5 +582,149 @@ mod tests {
         };
         assert_eq!(rc, error::IO);
         assert!(handle.is_null());
+    }
+}
+
+/// The bridge over a hand-built pair; nothing here needs the game.
+#[cfg(test)]
+mod synthetic_tests {
+    use super::*;
+    use crate::skill_info::test_rows::{entry, matrix, plain_buff};
+    use crate::test_synthetic::{row, table_206, table_legacy};
+    use std::ffi::{CStr, CString};
+    use std::ptr;
+
+    /// `(header, body)`: two skills, the higher key first.
+    fn sample() -> (Vec<u8>, Vec<u8>) {
+        let e = entry(matrix(&[&[plain_buff(5, &[1, 2])]]));
+        let (body, header) = table_206(&[row(900, "Test_Slash", e.clone()), row(20, "Test_Guard", e)], 2, 4);
+        (header, body)
+    }
+
+    struct Handle(*mut CrimsonSkillInfoHandle);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { crimson_skillinfo_free(self.0) };
+        }
+    }
+
+    fn load(header: &[u8], body: &[u8]) -> Result<Handle, i32> {
+        let mut h = ptr::null_mut();
+        let rc = unsafe {
+            crimson_skillinfo_load_from_bytes(header.as_ptr(), header.len(), body.as_ptr(), body.len(), &mut h)
+        };
+        assert_eq!(rc == error::OK, !h.is_null());
+        if rc == error::OK { Ok(Handle(h)) } else { Err(rc) }
+    }
+
+    /// Run a two-call string getter: the size query, a buffer one byte short,
+    /// then the exact size.
+    fn text(get: impl Fn(*mut u8, usize, *mut usize) -> i32) -> Result<String, i32> {
+        let mut need = usize::MAX;
+        let rc = get(ptr::null_mut(), 0, &mut need);
+        if rc != error::BUFFER_TOO_SMALL {
+            assert_eq!(need, 0, "nothing required on {rc}");
+            return Err(rc);
+        }
+        let mut buf = vec![0xAAu8; need];
+        assert_eq!(get(buf.as_mut_ptr(), need - 1, &mut need), error::BUFFER_TOO_SMALL);
+        assert!(buf.iter().all(|&b| b == 0xAA), "a short buffer is left alone");
+        assert_eq!(get(buf.as_mut_ptr(), buf.len(), &mut need), error::OK);
+        assert_eq!((need, buf.pop()), (buf.len() + 1, Some(0)));
+        Ok(String::from_utf8(buf).unwrap())
+    }
+
+    fn name(h: &Handle, key: u32) -> Result<String, i32> {
+        text(|b, n, need| unsafe { crimson_skillinfo_lookup_string_key(h.0, key, b, n, need) })
+    }
+
+    fn entry_at(h: &Handle, idx: u32) -> (u32, Result<String, i32>) {
+        let key = std::cell::Cell::new(u32::MAX);
+        let s = text(|b, n, need| unsafe { crimson_skillinfo_get_entry(h.0, idx, key.as_ptr(), b, n, need) });
+        (key.get(), s)
+    }
+
+    fn count(h: &Handle) -> u32 {
+        let mut n = u32::MAX;
+        assert_eq!(unsafe { crimson_skillinfo_entry_count(h.0, &mut n) }, error::OK);
+        n
+    }
+
+    #[test]
+    fn names_resolve_by_key_and_by_index_in_file_order() {
+        let (header, body) = sample();
+        let h = load(&header, &body).unwrap();
+        assert_eq!(count(&h), 2);
+        assert_eq!(entry_at(&h, 0), (900, Ok("Test_Slash".to_owned())));
+        assert_eq!(entry_at(&h, 1), (20, Ok("Test_Guard".to_owned())));
+        assert_eq!(entry_at(&h, 2), (0, Err(error::OUT_OF_RANGE)));
+        assert_eq!(name(&h, 20).as_deref(), Ok("Test_Guard"));
+        assert_eq!(name(&h, 21), Err(error::NOT_FOUND));
+        assert_eq!(load(&header, &body[1..]).err(), Some(error::BODY_PARSE));
+    }
+
+    /// The pre-2.06 layout holds the name in the body, where a byte that is not
+    /// UTF-8 becomes U+FFFD instead of failing the load.
+    #[test]
+    fn name_that_is_not_utf8_is_replaced_not_refused() {
+        let (mut body, header) = table_legacy(&[row(3, "aXb", entry(matrix(&[])))], 2, 4);
+        body[5] = 0xFF;
+        assert_eq!(name(&load(&header, &body).unwrap(), 3).as_deref(), Ok("a\u{FFFD}b"));
+    }
+
+    /// No index and no body: a parse error, as the index count is missing.
+    #[test]
+    fn empty_index_is_a_parse_error_and_a_zero_count_is_an_empty_table() {
+        let mut h = ptr::null_mut();
+        let rc = unsafe { crimson_skillinfo_load_from_bytes(ptr::null(), 0, ptr::null(), 0, &mut h) };
+        assert_eq!((rc, h.is_null()), (error::BODY_PARSE, true));
+        assert_eq!(count(&load(&[0, 0], &[]).unwrap()), 0);
+    }
+
+    #[test]
+    fn file_loader_reports_which_step_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |n: &str| CString::new(dir.path().join(n).to_str().unwrap()).unwrap();
+        let (header, body) = sample();
+        std::fs::write(dir.path().join("h"), &header).unwrap();
+        std::fs::write(dir.path().join("b"), &body).unwrap();
+        std::fs::write(dir.path().join("cut"), &body[1..]).unwrap();
+        let load_files = |a: &CStr, b: &CStr| {
+            let mut h = ptr::null_mut();
+            let rc = unsafe { crimson_skillinfo_load_from_file(a.as_ptr(), b.as_ptr(), &mut h) };
+            assert_eq!(rc == error::OK, !h.is_null());
+            if rc == error::OK { Ok(Handle(h)) } else { Err(rc) }
+        };
+        assert_eq!(name(&load_files(&path("h"), &path("b")).unwrap(), 900).as_deref(), Ok("Test_Slash"));
+        assert_eq!(load_files(&path("h"), &path("cut")).err(), Some(error::BODY_PARSE));
+        assert_eq!(load_files(&path("none"), &path("b")).err(), Some(error::IO));
+        assert_eq!(load_files(&path("h"), &path("none")).err(), Some(error::IO));
+        assert_eq!(load_files(c"\xFF", &path("b")).err(), Some(error::INVALID_PATH));
+        assert_eq!(load_files(&path("h"), c"\xFF").err(), Some(error::INVALID_PATH));
+    }
+
+    #[test]
+    fn null_pointers_are_refused() {
+        let (header, body) = sample();
+        let handle = load(&header, &body).unwrap();
+        let h: *const CrimsonSkillInfoHandle = handle.0;
+        let (mut key, mut need, mut out) = (0u32, 0usize, ptr::null_mut());
+        let (nbuf, x) = (ptr::null_mut::<u8>(), c"x".as_ptr());
+        let codes = unsafe {
+            [
+                crimson_skillinfo_load_from_file(ptr::null(), x, &mut out),
+                crimson_skillinfo_load_from_file(x, ptr::null(), &mut out),
+                crimson_skillinfo_load_from_file(x, x, ptr::null_mut()),
+                crimson_skillinfo_entry_count(h, ptr::null_mut()),
+                crimson_skillinfo_lookup_string_key(h, 900, nbuf, 0, ptr::null_mut()),
+                crimson_skillinfo_lookup_string_key(h, 900, nbuf, 4, &mut need),
+                crimson_skillinfo_get_entry(ptr::null(), 0, &mut key, nbuf, 0, &mut need),
+                crimson_skillinfo_get_entry(h, 0, ptr::null_mut(), nbuf, 0, &mut need),
+                crimson_skillinfo_get_entry(h, 0, &mut key, nbuf, 0, ptr::null_mut()),
+                crimson_skillinfo_get_entry(h, 0, &mut key, nbuf, 4, &mut need),
+            ]
+        };
+        assert_eq!(codes, [error::NULL_ARG; 10]);
+        unsafe { crimson_skillinfo_free(ptr::null_mut()) };
     }
 }

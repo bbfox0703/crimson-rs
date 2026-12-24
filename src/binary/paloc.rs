@@ -293,4 +293,36 @@ mod tests {
         b[0x0D..0x11].copy_from_slice(&u32::MAX.to_le_bytes());
         expect_err(&b, "implausible");
     }
+
+    /// The entries must end where the trailing count starts, so a count that
+    /// disagrees with them is an error either way.
+    #[test]
+    fn entry_count_must_match_the_entries() {
+        let set_count = |n: u32| {
+            let mut b = bare_list();
+            let at = b.len() - 4;
+            b[at..].copy_from_slice(&n.to_le_bytes());
+            b
+        };
+        let err = LocalizationFile::parse(&set_count(1)).unwrap_err().to_string();
+        // The first entry: id, two lengths, a 10-byte key and an 11-byte value.
+        assert!(err.contains("entry data ends at 0x25"), "{err}");
+        assert!(LocalizationFile::parse(&set_count(3)).is_err());
+        let err = LocalizationFile::parse(&set_count(u32::MAX)).unwrap_err().to_string();
+        assert!(err.contains("exceeds plausible max 3"), "{err}");
+        assert!(LocalizationFile::parse(&[0, 0, 0]).is_err(), "no room for the count");
+    }
+
+    /// A container whose lengths agree but whose block is not LZ4.
+    #[test]
+    fn container_with_a_damaged_block_is_an_error() {
+        let mut b = CONTAINER_MAGIC.to_vec();
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&20u32.to_le_bytes());
+        b.resize(CONTAINER_HEADER_LEN, 0);
+        b.push(0xF0); // 15 or more literals, and then nothing
+        let err = unwrap_container(&b).unwrap_err().to_string();
+        assert!(err.contains("LZ4 block"), "{err}");
+    }
 }

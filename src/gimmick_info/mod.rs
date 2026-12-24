@@ -241,4 +241,31 @@ mod tests {
             );
         }
     }
+
+    /// An element that names another gimmick has the shape of a row head but no
+    /// `/`-rooted asset path after it, so the row it names keeps the key.
+    #[test]
+    fn scan_skips_elements_without_an_asset_path() {
+        use crate::test_synthetic::lp;
+        const KEY: u32 = 0x000F_431B;
+        let head = |name: &str, key: u32| [lp(name), key.to_le_bytes().to_vec(), vec![0]].concat();
+        let body = [
+            head("InspectSocket_0", KEY),
+            lp("not/rooted"),
+            head("InspectSocket_1", KEY),
+            // An empty path followed by a '/'.
+            vec![0, 0, 0, 0, b'/'],
+            head("UnnamedTrigger_0", 0x0100_0000),
+            lp("/object/trigger.prefab"),
+            head("gimmick_lamp", KEY),
+            lp("/object/lamp.prefab"),
+            // The body ends inside the last element's path.
+            head("InspectSocket_2", 0x000F_431C),
+            vec![9, 0, 0],
+        ]
+        .concat();
+        let rows: Vec<(u32, String)> =
+            parse_gimmick_info_lossy(&body).into_iter().map(|e| (e.key, e.name)).collect();
+        assert_eq!(rows, [(KEY, "gimmick_lamp".to_owned())]);
+    }
 }

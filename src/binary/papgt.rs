@@ -387,4 +387,99 @@ mod tests {
         let err = PackGroupTreeMeta::parse(&[0x55; 40]).unwrap_err();
         assert!(err.to_string().to_lowercase().contains("checksum"), "{err}");
     }
+
+    /// The layout through 2.03, written out field by field: groups `0000` and
+    /// `0001`.
+    fn checksummed_papgt() -> Vec<u8> {
+        let mut body = Vec::new();
+        for (optional, language, name_offset, checksum) in [(0u8, 0x7FFFu16, 0u32, 0x11u32), (1, 2, 5, 0x22)] {
+            body.push(optional);
+            body.extend(language.to_le_bytes());
+            body.push(0);
+            body.extend(name_offset.to_le_bytes());
+            body.extend(checksum.to_le_bytes());
+        }
+        body.extend(10i32.to_le_bytes());
+        body.extend(b"0000\x000001\x00");
+        checksummed(2, &body)
+    }
+
+    fn checksummed(entry_count: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = 0x0102_0304u32.to_le_bytes().to_vec();
+        out.extend(checksum::calculate_checksum(body).to_le_bytes());
+        out.extend([entry_count, 5, 6, 0]);
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn checksummed_layout_reads_every_field() {
+        let data = checksummed_papgt();
+        let papgt = PackGroupTreeMeta::parse(&data).unwrap();
+        let h = &papgt.header;
+        assert_eq!((h.unknown0, h.entry_count, h.unknown1, h.unknown2), (0x0102_0304, 2, 5, 6));
+        let e = &papgt.entries[1];
+        assert_eq!((e.group_name.as_str(), e.entry.is_optional, e.entry.pack_meta_checksum), ("0001", 1, 0x22));
+        assert_eq!(e.entry.language, LanguageType(LanguageType::ENG));
+        assert_eq!(papgt.to_bytes().unwrap(), data);
+    }
+
+    /// Adding a group that is already listed replaces its entry and moves it to
+    /// the front; the others keep their names although the buffer grew.
+    #[test]
+    fn add_entry_replaces_a_group_of_the_same_name() {
+        let mut papgt = PackGroupTreeMeta::parse(&checksummed_papgt()).unwrap();
+        papgt.add_entry("0001", 0x99, 0, LanguageType::KOR).unwrap();
+        let papgt = PackGroupTreeMeta::parse(&papgt.to_bytes().unwrap()).unwrap();
+        let entries: Vec<_> = papgt
+            .entries
+            .iter()
+            .map(|e| (e.group_name.as_str(), e.entry.pack_meta_checksum, e.entry.is_optional, e.entry.language.0))
+            .collect();
+        assert_eq!(entries, [("0001", 0x99, 0, 1), ("0000", 0x11, 0, 0x7FFF)]);
+    }
+
+    /// The names are NUL-separated and the count is a `u8`: a name with a NUL
+    /// and a 256th group are refused and leave the PAPGT as it is, while
+    /// replacing one of 255 groups still works.
+    #[test]
+    fn add_entry_refuses_what_the_format_cannot_hold() {
+        let mut papgt = PackGroupTreeMeta::new();
+        assert_eq!(papgt.add_entry("a\0b", 1, 0, 0).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(papgt.entries.is_empty() && papgt.group_names_buffer.is_empty());
+        for i in 0..255 {
+            papgt.add_entry(&format!("{i:04}"), i, 0, LanguageType::ALL).unwrap();
+        }
+        let full = papgt.to_bytes().unwrap();
+        assert_eq!(papgt.add_entry("0255", 1, 0, 0).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(papgt.to_bytes().unwrap(), full);
+        papgt.add_entry("0007", 0xABCD, 0, LanguageType::ALL).unwrap();
+        let papgt = PackGroupTreeMeta::parse(&papgt.to_bytes().unwrap()).unwrap();
+        assert_eq!(papgt.entries.len(), 255);
+        assert_eq!((papgt.entries[0].group_name.as_str(), papgt.entries[0].entry.pack_meta_checksum), ("0007", 0xABCD));
+    }
+
+    /// Lengths and offsets that do not fit the data are errors although the
+    /// checksum is right.
+    #[test]
+    fn inconsistent_papgt_is_an_error() {
+        let err = PackGroupTreeMeta::parse(&checksummed(0, &(-1i32).to_le_bytes())).unwrap_err();
+        assert!(err.to_string().contains("negative PAPGT name buffer length"), "{err}");
+
+        let body = checksummed_papgt()[12..].to_vec();
+        for cut in 0..body.len() {
+            assert!(PackGroupTreeMeta::parse(&checksummed(2, &body[..cut])).is_err(), "cut at {cut}");
+        }
+        let data = checksummed_papgt();
+        for cut in 0..12 {
+            assert!(PackGroupTreeMeta::parse(&data[..cut]).is_err(), "header cut at {cut}");
+        }
+
+        let mut bad_name = body;
+        bad_name[4] = 10; // one past the last name
+        assert_eq!(
+            PackGroupTreeMeta::parse(&checksummed(2, &bad_name)).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 }

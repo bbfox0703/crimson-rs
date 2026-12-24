@@ -231,3 +231,57 @@ pub(crate) fn paloc_bytes(group: &str, lang: &str) -> Option<Vec<u8>> {
     }
     LocalizationFile { entries }.to_bytes().ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::pamt::{Compression, CryptoType};
+    use crate::binary::paz::PackGroupBuilder;
+
+    /// An install root whose group `0008` holds `directory/name`.
+    fn install(directory: &str, name: &str, data: &[u8]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let group = root.path().join("0008");
+        std::fs::create_dir(&group).unwrap();
+        let mut b = PackGroupBuilder::new(&group, Compression::Lz4, CryptoType::ChaCha20, [2, 14, 97], 1 << 20);
+        b.add_file(directory, name, data).unwrap();
+        b.finish().unwrap();
+        root
+    }
+
+    /// Absent means `None`, for the install and for the file.
+    #[test]
+    fn extracts_a_table_and_reports_absence_as_none() {
+        let name = body("synthetictable");
+        let root = install(bin_dir(), &name, b"table bytes");
+        assert_eq!(extract_bin_from(root.path(), &name).as_deref(), Some(&b"table bytes"[..]));
+        assert_eq!(extract_bin_from(root.path(), &header("synthetictable")), None);
+        assert_eq!(extract_bin_from(&root.path().join("dlc"), &name), None);
+        assert_eq!(extract_dlc_bin("no_such_dlc", &name), None);
+    }
+
+    /// An install that is there but not readable is drift, which must fail a
+    /// test instead of skipping it.
+    #[test]
+    #[should_panic(expected = "unreadable PAMT")]
+    fn damaged_pamt_panics() {
+        let root = install(bin_dir(), "t", b"x");
+        std::fs::write(root.path().join("0008").join("0.pamt"), [0x55; 64]).unwrap();
+        extract_bin_from(root.path(), "t");
+    }
+
+    #[test]
+    #[should_panic(expected = "directory")]
+    fn install_without_the_static_info_directory_panics() {
+        let root = install("gamedata/elsewhere", "t", b"x");
+        extract_bin_from(root.path(), "t");
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot extract t")]
+    fn table_with_a_missing_chunk_panics() {
+        let root = install(bin_dir(), "t", b"x");
+        std::fs::remove_file(root.path().join("0008").join("0.paz")).unwrap();
+        extract_bin_from(root.path(), "t");
+    }
+}

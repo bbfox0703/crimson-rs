@@ -644,3 +644,152 @@ mod tests {
         }
     }
 }
+
+/// Hand-written `dyecolorgroupinfo` rows, laid out as the module docs describe
+/// them. The C ABI tests build their tables from the same helpers.
+#[cfg(test)]
+pub(crate) mod test_rows {
+    use crate::test_synthetic::lp;
+
+    /// A 2.06 color, given as RGBA and stored as BGRA. `Some(key)` gates it
+    /// behind `CheckKnowledge(key)`.
+    pub(crate) fn color([r, g, b, a]: [u8; 4], knowledge: Option<u32>) -> Vec<u8> {
+        let mut out = vec![b, g, r, a];
+        match knowledge {
+            None => out.push(0),
+            Some(key) => {
+                out.extend([1, 1, 3, 0x24, 0]);
+                out.extend(key.to_le_bytes());
+                out.extend([1, 0, 0, 0, 0, 0, 0, 0, 1]);
+            }
+        }
+        out
+    }
+
+    /// A row after its key: flag, icon key, color count, colors, then the
+    /// trailer (marker, the key again, the display name's PALOC key).
+    pub(crate) fn rest(key: u32, colors: &[Vec<u8>], paloc_key: &str) -> Vec<u8> {
+        let mut b = vec![0, 0x0e, 0x62, 0x0e, 0x6d];
+        b.extend((colors.len() as u32).to_le_bytes());
+        b.extend(colors.concat());
+        b.extend([0x23, 0x31, 0x02, 0, 0]);
+        b.extend(key.to_le_bytes());
+        b.extend(lp(paloc_key));
+        b
+    }
+}
+
+#[cfg(test)]
+mod synthetic_tests {
+    use super::test_rows::{color, rest};
+    use super::*;
+    use crate::test_synthetic::{row, table_206, table_legacy};
+
+    const RED: [u8; 4] = [0xf2, 0x21, 0x20, 0xff];
+    const TEAL: [u8; 4] = [1, 2, 3, 0xff];
+
+    #[test]
+    fn both_table_layouts_read_every_field() {
+        let a = [color(RED, Some(1_001_287)), color(TEAL, None)];
+        let rows = [
+            row(0xc000_0001, "Test_Color_Group_I", rest(0xc000_0001, &a, "123456")),
+            row(7, "Test_Color_Group_II", rest(7, &[], "789")),
+        ];
+        for (body, header) in [table_206(&rows, 2, 4), table_legacy(&rows, 2, 4)] {
+            let got = parse_dye_color_group_info_lossy(&body, &header);
+            assert_eq!(got.len(), 2);
+            assert_eq!((got[0].key, got[0].name.as_str()), (0xc000_0001, "Test_Color_Group_I"));
+            assert_eq!(got[0].palette, [RED, TEAL]);
+            assert_eq!(got[0].conditions, [PaletteCondition::Knowledge(1_001_287), PaletteCondition::None]);
+            assert_eq!(got[0].display_name_paloc_key.as_deref(), Some("123456"));
+            // A row without colors still names its theme.
+            assert_eq!((got[1].key, got[1].palette.len()), (7, 0));
+            assert_eq!(got[1].display_name_paloc_key.as_deref(), Some("789"));
+        }
+    }
+
+    /// A row whose colors do not read stays in the table, with an empty
+    /// palette instead of a misread one.
+    #[test]
+    fn an_unreadable_palette_leaves_the_row_named_and_empty() {
+        let good = rest(7, &[color(RED, None), color(TEAL, None)], "789");
+        let parse = |r: Vec<u8>| {
+            let (body, header) = table_206(&[row(7, "Test_Group", r)], 2, 4);
+            let mut got = parse_dye_color_group_info_lossy(&body, &header);
+            assert_eq!(got.len(), 1);
+            assert_eq!((got[0].key, got[0].name.as_str()), (7, "Test_Group"));
+            got.remove(0)
+        };
+        assert_eq!(parse(good.clone()).palette, [RED, TEAL]);
+
+        // The color count sits after the flag and the icon key.
+        let with_count = |n: u32| {
+            let mut r = good.clone();
+            r[5..9].copy_from_slice(&n.to_le_bytes());
+            r
+        };
+        // 1,025 whole records: the cap is what refuses them.
+        let too_many = rest(7, &vec![color(RED, None); 1025], "789");
+        let cases = [
+            ("too short for a count", good[..8].to_vec()),
+            ("no trailer", good[..good.len() - 8].to_vec()),
+            ("trailer of another key", rest(8, &[color(RED, None)], "789")),
+            ("count 0 over two records", with_count(0)),
+            ("one record too few", with_count(1)),
+            ("one record too many", with_count(3)),
+            ("1,025 colors", too_many),
+        ];
+        for (what, r) in cases {
+            let e = parse(r);
+            assert!(e.palette.is_empty() && e.conditions.is_empty(), "{what}");
+            assert_eq!(e.display_name_paloc_key, None, "{what}");
+        }
+        assert_eq!(parse(rest(7, &vec![color(RED, None); 1024], "789")).palette.len(), 1024);
+    }
+
+    /// The trailer string is a decimal PALOC key; anything else is no key.
+    #[test]
+    fn a_trailer_that_is_not_a_decimal_key_gives_no_display_name() {
+        let parse = |r: Vec<u8>| {
+            let (body, header) = table_206(&[row(7, "Test_Group", r)], 2, 4);
+            parse_dye_color_group_info_lossy(&body, &header).remove(0)
+        };
+        let whole = rest(7, &[color(RED, None)], "789");
+        for r in [
+            rest(7, &[color(RED, None)], ""),
+            rest(7, &[color(RED, None)], "12a4"),
+            whole[..whole.len() - 1].to_vec(),
+            whole[..whole.len() - 5].to_vec(),
+        ] {
+            let e = parse(r);
+            assert_eq!(e.palette, [RED]);
+            assert_eq!(e.display_name_paloc_key, None);
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_usable_head_is_dropped_alone() {
+        let r = |key| rest(key, &[color(RED, None)], "789");
+        let long = "n".repeat(129);
+        let rows = [row(1, "", r(1)), row(2, &long, r(2)), row(3, &long[..128], r(3)), row(4, "Last", r(4))];
+        let (body, header) = table_206(&rows, 2, 4);
+        let keys = |body: &[u8], header: &[u8]| -> Vec<u32> {
+            parse_dye_color_group_info_lossy(body, header).iter().map(|e| e.key).collect()
+        };
+        assert_eq!(keys(&body, &header), [3, 4]);
+
+        // Legacy header: u16 count, then (u32 key, u32 offset) per row.
+        let (body, header) = table_legacy(&[row(3, "First", r(3)), row(4, "Last", r(4))], 2, 4);
+        assert_eq!(keys(&body, &header), [3, 4]);
+        let mut wrong_key = header.clone();
+        wrong_key[2] = 77;
+        assert_eq!(keys(&body, &wrong_key), [4]);
+        // The last row two bytes long holds no head.
+        let second_at = u32::from_le_bytes(header[14..18].try_into().unwrap()) as usize;
+        assert_eq!(keys(&body[..second_at + 2], &header), [3]);
+        let mut past_the_end = header.clone();
+        past_the_end[14..18].copy_from_slice(&(body.len() as u32 + 1).to_le_bytes());
+        assert!(keys(&body, &past_the_end).iter().all(|&k| k != 4));
+        assert!(keys(&body, &header[..header.len() - 1]).is_empty());
+    }
+}

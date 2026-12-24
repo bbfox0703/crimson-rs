@@ -486,4 +486,81 @@ mod tests {
         };
         assert_eq!(rc, error::NOT_FOUND);
     }
+
+    /// The return code and the four outputs, which start as recognisable
+    /// values.
+    fn read_file(path: &CStr) -> (i32, u16, u16, u16, u32) {
+        let (mut major, mut minor, mut patch, mut build) = (901, 902, 903, 904);
+        let rc = unsafe {
+            crimson_paver_read_from_file(path.as_ptr(), &mut major, &mut minor, &mut patch, &mut build)
+        };
+        (rc, major, minor, patch, build)
+    }
+
+    /// The install root and the stamp's own path read the same stamp, and a
+    /// 2.04+ stamp takes its build from behind the DLC list.
+    #[test]
+    fn read_from_file_takes_the_root_or_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let meta = root.path().join("meta");
+        std::fs::create_dir(&meta).unwrap();
+        let file = meta.join("0.paver");
+        let c = |p: &std::path::Path| CString::new(p.to_str().unwrap()).unwrap();
+
+        std::fs::write(&file, PAVER_1_09_LIVE).unwrap();
+        for path in [root.path(), &file] {
+            assert_eq!(read_file(&c(path)), (error::OK, 1, 9, 0, 0xbbf34824));
+        }
+
+        let mut dlc_stamp = vec![2, 0, 7, 0, 3, 0, 1, 0, 0, 0];
+        dlc_stamp.extend(crate::test_synthetic::lp("dlc_xx"));
+        dlc_stamp.extend([9, 0, 0, 0, 0x44, 0x33, 0x22, 0x11]);
+        std::fs::write(&file, dlc_stamp).unwrap();
+        assert_eq!(read_file(&c(root.path())), (error::OK, 2, 7, 3, 0x1122_3344));
+    }
+
+    /// Each failure has its own code and leaves the outputs alone.
+    #[test]
+    fn read_from_file_failures_leave_the_outputs() {
+        let root = tempfile::tempdir().unwrap();
+        let root_c = CString::new(root.path().to_str().unwrap()).unwrap();
+        let untouched = |rc| (rc, 901, 902, 903, 904);
+        assert_eq!(read_file(c"\xFF"), untouched(error::INVALID_PATH));
+        assert_eq!(read_file(&root_c), untouched(error::NOT_FOUND), "no meta/0.paver");
+
+        let stamp = root.path().join("meta").join("0.paver");
+        std::fs::create_dir_all(&stamp).unwrap();
+        assert_eq!(read_file(&root_c), untouched(error::IO), "a directory cannot be read as a file");
+        std::fs::remove_dir(&stamp).unwrap();
+        std::fs::write(&stamp, &PAVER_1_08_LIVE[..9]).unwrap();
+        assert_eq!(read_file(&root_c), untouched(error::BODY_PARSE), "nine bytes");
+    }
+
+    #[test]
+    fn null_arguments_are_refused() {
+        let (mut a, mut b, mut c, mut d) = (0u16, 0u16, 0u16, 0u32);
+        let (n16, n32) = (ptr::null_mut(), ptr::null_mut());
+        let path = c"x".as_ptr();
+        unsafe {
+            assert_eq!(crimson_paver_read_from_file(ptr::null(), &mut a, &mut b, &mut c, &mut d), error::NULL_ARG);
+            assert_eq!(crimson_paver_read_from_file(path, n16, &mut b, &mut c, &mut d), error::NULL_ARG);
+            assert_eq!(crimson_paver_read_from_file(path, &mut a, n16, &mut c, &mut d), error::NULL_ARG);
+            assert_eq!(crimson_paver_read_from_file(path, &mut a, &mut b, n16, &mut d), error::NULL_ARG);
+            assert_eq!(crimson_paver_read_from_file(path, &mut a, &mut b, &mut c, n32), error::NULL_ARG);
+            // Null data with a length is a mistake; without one it is an empty
+            // stamp.
+            assert_eq!(crimson_paver_read_from_bytes(ptr::null(), 10, &mut a, &mut b, &mut c, &mut d), error::NULL_ARG);
+            assert_eq!(crimson_paver_read_from_bytes(ptr::null(), 0, &mut a, &mut b, &mut c, &mut d), error::BODY_PARSE);
+        }
+    }
+
+    /// The one-call gate: the target version passes, and another major or an
+    /// unlisted minor does not.
+    #[test]
+    fn parser_supports_is_one_or_zero() {
+        let (major, minor) = (PARSER_TARGET_GAMEDATA_MAJOR, PARSER_TARGET_GAMEDATA_MINOR);
+        assert_eq!(crimson_parser_supports(major, minor, PARSER_MIN_GAMEDATA_PATCH), 1);
+        assert_eq!(crimson_parser_supports(major + 1, minor, PARSER_MIN_GAMEDATA_PATCH), 0);
+        assert_eq!(crimson_parser_supports(major, u16::MAX, PARSER_MIN_GAMEDATA_PATCH), 0);
+    }
 }

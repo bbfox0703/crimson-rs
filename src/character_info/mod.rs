@@ -320,3 +320,102 @@ mod tests {
         }
     }
 }
+
+/// Hand-written `characterinfo` rows; the C ABI tests use them too.
+#[cfg(test)]
+pub(crate) mod test_rows {
+    // The offsets the module docs give, written out so that a row does not
+    // follow the parser's constants.
+    /// `FactionKey` on 2.06: bytes after `[key][u32 row index]`.
+    pub(crate) const FACTION_2_06: usize = 151;
+    /// `FactionKey` before 2.06: bytes after the key.
+    pub(crate) const FACTION_PRE_2_06: usize = 149;
+    /// `_isMarriageable`, in either layout.
+    pub(crate) const MARRIAGEABLE: usize = 24;
+
+    /// A row after its head, zero but for the two fields the parser reads.
+    /// `faction_at` is counted from the row's first byte after the head.
+    pub(crate) fn rest(faction_at: usize, faction: u32, marriageable: bool) -> Vec<u8> {
+        let mut b = vec![0u8; faction_at + 4 + 16];
+        b[MARRIAGEABLE] = u8::from(marriageable);
+        b[faction_at..faction_at + 4].copy_from_slice(&faction.to_le_bytes());
+        b
+    }
+}
+
+#[cfg(test)]
+mod synthetic_tests {
+    use super::test_rows::{FACTION_2_06, FACTION_PRE_2_06, MARRIAGEABLE, rest};
+    use super::*;
+    use crate::test_synthetic::{lp, row, table_206, table_legacy};
+
+    type Fields<'a> = (u32, &'a str, u32, bool);
+
+    fn fields(entries: &[CharacterInfoEntry]) -> Vec<Fields<'_>> {
+        entries.iter().map(|e| (e.key, e.name.as_str(), e.faction_key, e.marriageable)).collect()
+    }
+
+    /// `[name][key][0x00]` and enough zeros to scan past.
+    fn anchor(name: &str, key: u32) -> Vec<u8> {
+        let mut b = lp(name);
+        b.extend(key.to_le_bytes());
+        b.extend([0u8; 16]);
+        b
+    }
+
+    /// 2.06: the header names every row, hashed 32-bit keys included.
+    #[test]
+    fn a_named_header_gives_every_row_and_its_fields() {
+        let rows = [
+            row(1, "Hero", rest(FACTION_2_06, 1_000_000, false)),
+            row(0x7739_5fed, "NHM_Test_Noble", rest(FACTION_2_06, 7, true)),
+            // Too short for either field.
+            row(3, "12345", vec![0u8; MARRIAGEABLE]),
+        ];
+        let (body, header) = table_206(&rows, 2, 4);
+        assert_eq!(
+            fields(&parse_character_info_lossy_with_header(&body, &header)),
+            [(1, "Hero", 1_000_000, false), (0x7739_5fed, "NHM_Test_Noble", 7, true), (3, "12345", 0, false)]
+        );
+    }
+
+    /// An older header holds no names, so the rows come from the body scan,
+    /// where the faction sits two bytes earlier.
+    #[test]
+    fn a_header_without_names_falls_back_to_the_body_scan() {
+        let rows = [
+            row(1, "Hero", rest(FACTION_PRE_2_06, 1_000_000, true)),
+            row(0x00f4d, "_NPC_Bandit", rest(FACTION_PRE_2_06, 1_000_128, false)),
+        ];
+        let (body, header) = table_legacy(&rows, 2, 4);
+        let expected = [(1, "Hero", 1_000_000, true), (0xf4d, "_NPC_Bandit", 1_000_128, false)];
+        assert_eq!(fields(&parse_character_info_lossy_with_header(&body, &header)), expected);
+        assert_eq!(fields(&parse_character_info_lossy(&body)), expected);
+    }
+
+    #[test]
+    fn the_body_scan_takes_only_heads_that_look_like_rows() {
+        let mut nonzero_after_key = anchor("Bad_Tail", 5);
+        nonzero_after_key[4 + 8 + 4] = 1;
+        let long = "n".repeat(129);
+        let data = [
+            anchor("81923", 5),            // an embedded number, not a name
+            anchor("Hashed", 0x0100_0005), // a key past 24 bits
+            anchor("ZeroKey", 0),
+            anchor("Bad-Char", 5),
+            anchor("x", 5),
+            anchor(&long, 5),
+            nonzero_after_key,
+            anchor("2H_Soldier", 0x00ff_ffff),
+            anchor(&long[..128], 6),
+            anchor("ok", 7),
+        ]
+        .concat();
+        let got = parse_character_info_lossy(&data);
+        assert_eq!(
+            got.iter().map(|e| (e.key, e.name.as_str())).collect::<Vec<_>>(),
+            [(0x00ff_ffff, "2H_Soldier"), (6, &long[..128]), (7, "ok")]
+        );
+        assert!(parse_character_info_lossy(&[]).is_empty());
+    }
+}
