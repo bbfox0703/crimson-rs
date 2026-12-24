@@ -176,8 +176,10 @@ pub mod error {
     /// scalar fields are supported by that entry point.
     pub const NOT_SCALAR_FIELD_KIND: i32 = -18;
     /// A length-changing mutation produced bytes the parser can't read
-    /// back (e.g. `Body::write` errored, or the re-parse failed). The
-    /// handle's state is restored to what it was before the call.
+    /// back (e.g. `Body::write` errored, or the re-parse failed), or
+    /// `crimson_save_transplant_list_element` was given an element of a
+    /// class the two saves define differently. The handle's state is
+    /// restored to what it was before the call.
     pub const MUTATION_INVALID: i32 = -19;
     /// A length-changing inline-bytes mutation targeted a field whose
     /// schema `meta_kind` isn't `1` (InlineBytes). For example, calling
@@ -2882,6 +2884,40 @@ fn remap_block_type_indices(
     Ok(())
 }
 
+/// Whether every class whose instances make up `block` has the same fields in
+/// both schemas: name, type, kind and size, in the same order. The encoder
+/// writes the block from the source's definitions and the target reads it by
+/// its own, so a difference shifts or reinterprets the values. A class either
+/// schema lacks counts as different.
+fn same_definitions_for_element(block: &ObjectBlock, source: &[crate::save::TypeDef], target: &[crate::save::TypeDef]) -> bool {
+    fn collect<'a>(block: &'a ObjectBlock, out: &mut std::collections::BTreeSet<&'a str>) {
+        out.insert(&block.class_name);
+        for field in &block.fields {
+            match &field.value {
+                FieldValue::Locator { child_type_name, child, .. } => {
+                    out.insert(child_type_name);
+                    if let Some(c) = child {
+                        collect(c, out);
+                    }
+                }
+                FieldValue::ObjectList { elements, .. } => elements.iter().for_each(|e| collect(e, out)),
+                _ => {}
+            }
+        }
+    }
+    let mut classes = std::collections::BTreeSet::new();
+    collect(block, &mut classes);
+    classes.into_iter().all(|name| {
+        let find = |types: &[crate::save::TypeDef]| types.iter().position(|t| t.name == name);
+        let (Some(s), Some(t)) = (find(source), find(target)) else { return false };
+        let (s, t) = (&source[s].fields, &target[t].fields);
+        s.len() == t.len()
+            && s.iter().zip(t).all(|(a, b)| {
+                (&a.name, &a.type_name, a.meta_kind, a.meta_size) == (&b.name, &b.type_name, b.meta_kind, b.meta_size)
+            })
+    })
+}
+
 /// Transplant one `object_list` element from a SOURCE save into a TARGET
 /// save's list, retargeting the element's embedded schema type-indices
 /// from the source's numbering to the target's (keyed by class name).
@@ -2896,9 +2932,10 @@ fn remap_block_type_indices(
 ///
 /// Both saves must share the same field DEFINITIONS for every class the
 /// element references (same game version) — only the per-save type-index
-/// numbering may differ. On a definition mismatch the post-insert
-/// re-decode rejects the bytes with `MUTATION_INVALID` and the target is
-/// rolled back.
+/// numbering may differ. A class whose fields differ in name, type, kind,
+/// size or order returns `MUTATION_INVALID` before anything is written, also
+/// inside a deferred batch. To carry an element across patches use
+/// [`crimson_save_list_insert_element_template`](element_template::crimson_save_list_insert_element_template).
 ///
 /// Errors: `NULL_ARG`, `OUT_OF_RANGE` (bad block/path/element idx, or
 /// `insert_at > count`), `NOT_OBJECT_LIST` (source/target field isn't a
@@ -2968,6 +3005,10 @@ pub unsafe extern "C" fn crimson_save_transplant_list_element(
             return error::OUT_OF_RANGE;
         };
         let mut transplanted = src_el.clone();
+        let same_definitions = {
+            let target = unsafe { &*target_handle };
+            same_definitions_for_element(src_el, &source.body.schema.types, &target.body.schema.types)
+        };
         let target = unsafe { &mut *target_handle };
 
         // 2) Retarget type-indices to the target schema (owned-key map so
@@ -2982,10 +3023,11 @@ pub unsafe extern "C" fn crimson_save_transplant_list_element(
         if remap_block_type_indices(&mut transplanted, &target_map).is_err() {
             return error::TRANSPLANT_TYPE_MISSING;
         }
+        if !same_definitions {
+            return error::MUTATION_INVALID;
+        }
 
-        // 3) Splice into the target list. The re-encode + re-decode inside
-        //    apply_length_changing_mutation validates the grafted bytes;
-        //    a definition mismatch surfaces as MUTATION_INVALID + rollback.
+        // 3) Splice into the target list.
         apply_length_changing_mutation(target, move |blocks| {
             let field =
                 navigate_mut_to_field(blocks, target_block_idx, t_steps, target_field_idx)?;
