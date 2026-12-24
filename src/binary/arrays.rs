@@ -184,3 +184,37 @@ impl<'a> BinaryReadTracked<'a> for [u8; 3] {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::binary::codec_check::{check, framed};
+
+    /// Fixed arrays are their elements back to back with no count, and every
+    /// element is its own leaf.
+    #[test]
+    fn fixed_arrays_are_elements_back_to_back() {
+        let floats = framed(&[0, 0, 0x80, 0x3F, 0, 0, 0, 0xC0, 0, 0, 0, 0x3F]);
+        let v: [f32; 3] = check(&floats, &[("row[0]", 4, "f32"), ("row[1]", 4, "f32"), ("row[2]", 4, "f32")]);
+        assert_eq!(v, [1.0, -2.0, 0.5]);
+
+        let v: [u32; 2] = check(&framed(&[1, 0, 0, 0, 0, 1, 0, 0]), &[("row[0]", 4, "u32"), ("row[1]", 4, "u32")]);
+        assert_eq!(v, [1, 256]);
+
+        let v: [u32; 4] = check(
+            &framed(&[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 4]),
+            &[("row[0]", 4, "u32"), ("row[1]", 4, "u32"), ("row[2]", 4, "u32"), ("row[3]", 4, "u32")],
+        );
+        assert_eq!(v, [1, 2, 3, 0x0400_0000]);
+
+        let v: [u8; 3] = check(&framed(&[9, 8, 7]), &[("row[0]", 1, "u8"), ("row[1]", 1, "u8"), ("row[2]", 1, "u8")]);
+        assert_eq!(v, [9, 8, 7]);
+
+        // Twelve inventory slots, the last eight unused.
+        let mut bytes = vec![1, 0, 2, 0, 3, 0, 0, 4];
+        bytes.extend([0xFF, 0].repeat(8));
+        let paths: Vec<String> = (0..12).map(|i| format!("row[{i}]")).collect();
+        let leaves: Vec<_> = paths.iter().map(|p| (p.as_str(), 2, "u16")).collect();
+        let v: [u16; 12] = check(&framed(&bytes), &leaves);
+        assert_eq!(v, [1, 2, 3, 0x0400, 255, 255, 255, 255, 255, 255, 255, 255]);
+    }
+}

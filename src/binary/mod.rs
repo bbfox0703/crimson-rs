@@ -321,3 +321,151 @@ macro_rules! py_binary_struct {
         }
     };
 }
+
+/// Codec checks shared by the tests of the types in this module.
+#[cfg(test)]
+pub(crate) mod codec_check {
+    use super::*;
+
+    /// Bytes ahead of the value, so that an offset counted from the start of
+    /// the buffer instead of the value shows up.
+    const LEAD: [u8; 3] = [0xEE, 0xEE, 0xEE];
+
+    /// `bytes` with unrelated bytes on both sides, the shape [`check`] takes.
+    pub(crate) fn framed(bytes: &[u8]) -> Vec<u8> {
+        [&LEAD[..], bytes, &[0xEE]].concat()
+    }
+
+    /// Read the value inside `buf` (from [`framed`]) with both readers and
+    /// return it. Both must stop at its last byte and write its bytes back; the
+    /// tracked one must report `leaves`, as `(path, length, type)` back to back
+    /// from the first byte, and restore the path; and a buffer that ends
+    /// anywhere inside the value must be an error for both.
+    pub(crate) fn check<'a, T>(buf: &'a [u8], leaves: &[(&str, usize, &str)]) -> T
+    where
+        T: BinaryRead<'a> + BinaryReadTracked<'a> + BinaryWrite,
+    {
+        let (start, end) = (LEAD.len(), buf.len() - 1);
+        let written = |v: &T| {
+            let mut out = Vec::new();
+            v.write_to(&mut out).unwrap();
+            out
+        };
+
+        let mut offset = start;
+        let plain = T::read_from(buf, &mut offset).unwrap();
+        assert_eq!(offset, end, "read_from stops at the end of the value");
+        assert_eq!(written(&plain), buf[start..end]);
+
+        let (mut offset, mut path, mut ranges) = (start, "row".to_string(), Vec::new());
+        let tracked = T::read_tracked(buf, &mut offset, &mut path, &mut ranges).unwrap();
+        assert_eq!(offset, end, "read_tracked stops at the end of the value");
+        assert_eq!(path, "row", "read_tracked restores the path");
+        assert_eq!(written(&tracked), buf[start..end]);
+        let mut at = start;
+        let expected: Vec<_> = leaves
+            .iter()
+            .map(|&(path, len, ty)| {
+                at += len;
+                (path, at - len, at, ty)
+            })
+            .collect();
+        let got: Vec<_> = ranges.iter().map(|r| (r.path.as_str(), r.start, r.end, r.ty)).collect();
+        assert_eq!(got, expected);
+
+        for cut in start..end {
+            assert!(T::read_from(&buf[..cut], &mut { start }).is_err(), "read_from, cut at {cut}");
+            assert!(
+                T::read_tracked(&buf[..cut], &mut { start }, &mut path, &mut Vec::new()).is_err(),
+                "read_tracked, cut at {cut}"
+            );
+        }
+        plain
+    }
+
+    /// The error both readers give for `bytes`, which must be the same.
+    pub(crate) fn error_kind<'a, T>(bytes: &'a [u8]) -> io::ErrorKind
+    where
+        T: BinaryRead<'a> + BinaryReadTracked<'a>,
+    {
+        let plain = T::read_from(bytes, &mut 0).err().expect("read_from accepts the bytes").kind();
+        let tracked = T::read_tracked(bytes, &mut 0, &mut String::new(), &mut Vec::new());
+        assert_eq!(tracked.err().expect("read_tracked accepts the bytes").kind(), plain);
+        plain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::codec_check::{check, framed};
+    use super::*;
+
+    py_binary_struct! {
+        pub struct Sample<'a> {
+            pub kind: u8,
+            pub name: CString<'a>,
+            pub extra: u16 => kind == 2,
+            pub list: CArray<LocalizableString<'a>>,
+        }
+    }
+
+    /// Fields read in declaration order; one with a condition takes bytes only
+    /// when an earlier field says so. Leaves carry the dotted path to them.
+    #[test]
+    fn struct_macro_reads_a_conditional_field_only_when_its_condition_holds() {
+        let with = framed(&[2, 1, 0, 0, 0, b'n', 0x34, 0x12, 1, 0, 0, 0, 9, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let s: Sample = check(
+            &with,
+            &[
+                ("row.kind", 1, "u8"),
+                ("row.name.__len__", 4, "CString.len"),
+                ("row.name", 1, "CString"),
+                ("row.extra", 2, "u16"),
+                ("row.list.__count__", 4, "CArray.count"),
+                ("row.list[0].category", 1, "u8"),
+                ("row.list[0].index", 8, "u64"),
+                ("row.list[0].default.__len__", 4, "CString.len"),
+                ("row.list[0].default", 0, "CString"),
+            ],
+        );
+        assert_eq!((s.kind, s.name.as_str(), s.extra), (2, "n", Some(0x1234)));
+        assert_eq!((s.list.items[0].category, s.list.items[0].index), (9, 7));
+
+        let without = framed(&[3, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let s: Sample = check(
+            &without,
+            &[
+                ("row.kind", 1, "u8"),
+                ("row.name.__len__", 4, "CString.len"),
+                ("row.name", 0, "CString"),
+                ("row.list.__count__", 4, "CArray.count"),
+            ],
+        );
+        assert_eq!((s.kind, s.extra, s.list.items.len()), (3, None, 0));
+    }
+
+    /// At the root a segment has no leading dot; an index attaches directly.
+    #[test]
+    fn path_segments_join_with_dots_and_pop_back() {
+        let mut path = String::new();
+        let root = push_path(&mut path, "a");
+        let index = push_index(&mut path, 12);
+        let leaf = push_path(&mut path, "b");
+        assert_eq!(path, "a[12].b");
+        pop_path(&mut path, leaf);
+        assert_eq!(path, "a[12]");
+        pop_path(&mut path, index);
+        assert_eq!(path, "a");
+        pop_path(&mut path, root);
+        assert_eq!(path, "");
+    }
+
+    /// `offset + need` past `usize::MAX` is an error, not a wrapped sum that
+    /// passes the check.
+    #[test]
+    fn check_remaining_does_not_wrap() {
+        assert!(check_remaining(&[0; 4], 1, 3).is_ok());
+        assert_eq!(check_remaining(&[0; 4], 2, 3).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(check_remaining(&[0; 4], 2, usize::MAX).is_err());
+    }
+}

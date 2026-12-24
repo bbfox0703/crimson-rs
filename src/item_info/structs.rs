@@ -913,3 +913,119 @@ mod tests {
         assert_eq!(out, bytes);
     }
 }
+
+/// Variant tags and the enchant list's own framing, through both readers.
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+    use crate::item_info::test_rows::le;
+
+    /// Read `bytes` with the plain and the tracked reader and return the value,
+    /// checking that both consume all of it, that the ranges tile it and that
+    /// it writes back unchanged.
+    fn read_both<'a, T>(bytes: &'a [u8]) -> T
+    where
+        T: BinaryRead<'a> + BinaryReadTracked<'a> + BinaryWrite + std::fmt::Debug,
+    {
+        let mut at = 0;
+        let plain = T::read_from(bytes, &mut at).unwrap();
+        assert_eq!(at, bytes.len());
+        let (mut at, mut path, mut ranges) = (0, "f".to_owned(), Vec::new());
+        let tracked = T::read_tracked(bytes, &mut at, &mut path, &mut ranges).unwrap();
+        assert_eq!((at, path.as_str()), (bytes.len(), "f"));
+        assert_eq!(format!("{plain:?}"), format!("{tracked:?}"));
+        let mut next = 0;
+        for r in &ranges {
+            assert_eq!(r.start, next, "{}", r.path);
+            next = r.end;
+        }
+        assert_eq!(next, bytes.len());
+        let mut out = Vec::new();
+        tracked.write_to(&mut out).unwrap();
+        assert_eq!(out, bytes);
+        plain
+    }
+
+    /// Both readers refuse `bytes` with `InvalidData` and a message holding `what`.
+    fn refused<'a, T>(bytes: &'a [u8], what: &str)
+    where
+        T: BinaryRead<'a> + BinaryReadTracked<'a> + std::fmt::Debug,
+    {
+        let plain = T::read_from(bytes, &mut 0).unwrap_err();
+        let tracked = T::read_tracked(bytes, &mut 0, &mut String::new(), &mut Vec::new()).unwrap_err();
+        for e in [plain, tracked] {
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+            assert!(e.to_string().contains(what), "{e}");
+        }
+    }
+
+    #[test]
+    fn sub_item_tag_picks_the_payload() {
+        let read = |tag: u8| {
+            let b = le![tag, 500u32];
+            read_both::<SubItem>(&b).value
+        };
+        assert!(matches!(read(0), SubItemValue::Item(ItemKey(500))));
+        assert!(matches!(read(3), SubItemValue::Character(CharacterKey(500))));
+        assert!(matches!(read(9), SubItemValue::Gimmick(GimmickInfoKey(500))));
+        for tag in 14..=18u8 {
+            let b = [tag];
+            let s = read_both::<SubItem>(&b);
+            assert!(matches!(s.value, SubItemValue::None));
+            assert_eq!(s.type_id, tag);
+        }
+        for tag in [1u8, 13, 19] {
+            refused::<SubItem>(&le![tag, 500u32], &format!("unknown SubItem type: {tag}"));
+        }
+    }
+
+    #[test]
+    fn sealable_tag_picks_the_payload() {
+        let read = |tag: u8| {
+            let b = le![tag, 600u32, 700u64, 500u32];
+            format!("{:?}", read_both::<SealableItemInfo>(&b).value)
+        };
+        assert_eq!(read(0), "Item(ItemKey(500))");
+        assert_eq!(read(1), "Gimmick(GimmickInfoKey(500))");
+        assert_eq!(read(3), "Character(CharacterKey(500))");
+        assert_eq!(read(4), "Tribe(TribeInfoKey(500))");
+        let b = le![2u8, 600u32, 700u64, "tag"];
+        let s = read_both::<SealableItemInfo>(&b);
+        assert_eq!((s.item_key, s.unknown0), (ItemKey(600), 700));
+        assert!(matches!(&s.value, SealableValue::String(t) if t.as_str() == "tag"));
+        refused::<SealableItemInfo>(&le![5u8, 600u32, 700u64, 500u32], "unknown SealableItemInfo type: 5");
+    }
+
+    /// Flag 0 is the lone byte; flag 1 is followed by a count even when that
+    /// count is 0, and both forms keep their bytes.
+    #[test]
+    fn enchant_list_keeps_absent_and_empty_apart() {
+        let absent = read_both::<EnchantDataList>(&[0]);
+        assert_eq!((absent.flag, absent.items.len()), (0, 0));
+        let empty = read_both::<EnchantDataList>(&[1, 0, 0, 0, 0]);
+        assert_eq!((empty.flag, empty.items.len()), (1, 0));
+    }
+
+    /// N elements carry N-1 separators. A list built without them writes zeros.
+    #[test]
+    fn enchant_separators_sit_between_elements() {
+        // An element with empty lists: level, four stat lists, two more, u32.
+        let elem = |level: u16| le![level, vec![0u8; 6 * 4], 9u32];
+        let bytes = le![1u8, 3u32, elem(1), 0x1122_3344u32, elem(2), 0x22u32, elem(3)];
+        let mut list = read_both::<EnchantDataList>(&bytes);
+        assert_eq!(list.separators, [0x1122_3344, 0x22]);
+        assert_eq!(list.items.iter().map(|e| e.level).collect::<Vec<_>>(), [1, 2, 3]);
+
+        list.separators.clear();
+        let mut out = Vec::new();
+        list.write_to(&mut out).unwrap();
+        assert_eq!(out, le![1u8, 3u32, elem(1), 0u32, elem(2), 0u32, elem(3)]);
+    }
+
+    /// A count larger than what is left is refused before anything is allocated.
+    #[test]
+    fn enchant_count_past_the_data_is_refused() {
+        refused::<EnchantDataList>(&le![1u8, 0xEB00_0000u32, 0u32], "count 3942645760 exceeds remaining bytes 4");
+        refused::<EnchantDataList>(&le![1u8, 5u32, 0u32], "count 5 exceeds remaining bytes 4");
+    }
+}

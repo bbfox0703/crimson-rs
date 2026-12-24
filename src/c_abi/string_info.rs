@@ -531,4 +531,105 @@ mod tests {
         assert_eq!(rc, error::IO);
         assert!(handle.is_null());
     }
+
+    use crate::test_synthetic::{Row, lp, row, table_206, table_legacy};
+
+    /// Three strings, the second hash repeated.
+    fn sample_rows() -> [Row<'static>; 3] {
+        [(0xA1, "cd_icon_test.dds"), (0xB2, "one"), (0xB2, "two")]
+            .map(|(hash, s)| row(hash, "", [&[0][..], &lp(s)].concat()))
+    }
+
+    /// Run a two-call getter: size query, a buffer one byte short that must stay
+    /// untouched, then the fill. Returns the text, or the first call's error.
+    fn two_call(mut get: impl FnMut(*mut u8, usize, *mut usize) -> i32) -> Result<String, i32> {
+        let mut required = 77usize;
+        let rc = get(ptr::null_mut(), 0, &mut required);
+        if rc != error::BUFFER_TOO_SMALL {
+            assert_eq!(required, 0);
+            return Err(rc);
+        }
+        let size = required;
+        let mut buf = vec![0xEE; size];
+        assert_eq!(get(buf.as_mut_ptr(), size - 1, &mut required), error::BUFFER_TOO_SMALL);
+        assert!(buf.iter().all(|&b| b == 0xEE));
+        assert_eq!(get(buf.as_mut_ptr(), size, &mut required), error::OK);
+        assert_eq!(buf.pop(), Some(0), "NUL-terminated");
+        Ok(String::from_utf8(buf).unwrap())
+    }
+
+    /// A table of either layout, from a file or from memory, lists its strings
+    /// in file order and looks them up by hash; the first of a repeated hash
+    /// wins.
+    #[test]
+    fn c_abi_string_info_synthetic_lookup_and_enumeration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stringinfo.bin");
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        for (body, _) in [table_206(&sample_rows(), 2, 4), table_legacy(&sample_rows(), 2, 4)] {
+            std::fs::write(&path, &body).unwrap();
+            let (mut from_file, mut from_bytes) = (ptr::null_mut(), ptr::null_mut());
+            unsafe {
+                assert_eq!(crimson_string_info_load_from_file(path_c.as_ptr(), &mut from_file), error::OK);
+                assert_eq!(crimson_string_info_load_from_bytes(body.as_ptr(), body.len(), &mut from_bytes), error::OK);
+            }
+            for h in [from_file, from_bytes] {
+                let mut count = 0;
+                assert_eq!(unsafe { crimson_string_info_entry_count(h, &mut count) }, error::OK);
+                assert_eq!(count, 3);
+                let entry = |i: u32| {
+                    let mut hash = 0;
+                    let text = two_call(|b, n, r| unsafe { crimson_string_info_get_entry(h, i, &mut hash, b, n, r) });
+                    text.map(|t| (hash, t))
+                };
+                assert_eq!(entry(0), Ok((0xA1, "cd_icon_test.dds".into())));
+                assert_eq!(entry(1), Ok((0xB2, "one".into())));
+                assert_eq!(entry(2), Ok((0xB2, "two".into())));
+                assert_eq!(entry(3), Err(error::OUT_OF_RANGE));
+                let lookup = |hash| two_call(|b, n, r| unsafe { crimson_string_info_lookup_by_hash(h, hash, b, n, r) });
+                assert_eq!(lookup(0xA1).as_deref(), Ok("cd_icon_test.dds"));
+                assert_eq!(lookup(0xB2).as_deref(), Ok("one"));
+                assert_eq!(lookup(1), Err(error::NOT_FOUND), "a row index is not a hash");
+                unsafe { crimson_string_info_free(h) };
+            }
+        }
+    }
+
+    #[test]
+    fn c_abi_string_info_load_from_file_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.bin");
+        let (body, _) = table_206(&sample_rows(), 2, 4);
+        std::fs::write(&path, &body[..body.len() - 1]).unwrap();
+        let path_c = CString::new(path.to_str().unwrap()).unwrap();
+        for (p, code) in [(path_c.as_c_str(), error::BODY_PARSE), (c"\xFF", error::INVALID_PATH)] {
+            let mut handle = ptr::dangling_mut::<CrimsonStringInfoHandle>();
+            assert_eq!(unsafe { crimson_string_info_load_from_file(p.as_ptr(), &mut handle) }, code);
+            assert!(handle.is_null(), "a failed load leaves no handle");
+        }
+        let mut handle = ptr::null_mut();
+        assert_eq!(unsafe { crimson_string_info_load_from_file(ptr::null(), &mut handle) }, error::NULL_ARG);
+        assert_eq!(unsafe { crimson_string_info_load_from_file(path_c.as_ptr(), ptr::null_mut()) }, error::NULL_ARG);
+    }
+
+    /// Outputs must be there, and a buffer may be null only with length 0.
+    #[test]
+    fn c_abi_string_info_getters_refuse_null() {
+        let (body, _) = table_206(&sample_rows(), 2, 4);
+        let mut h = ptr::null_mut();
+        let (mut hash, mut required) = (0u32, 0usize);
+        let null = ptr::null_mut::<u8>();
+        unsafe {
+            assert_eq!(crimson_string_info_load_from_bytes(body.as_ptr(), body.len(), &mut h), error::OK);
+            assert_eq!(crimson_string_info_entry_count(h, ptr::null_mut()), error::NULL_ARG);
+            assert_eq!(crimson_string_info_lookup_by_hash(h, 0xA1, null, 0, ptr::null_mut()), error::NULL_ARG);
+            assert_eq!(crimson_string_info_lookup_by_hash(h, 0xA1, null, 4, &mut required), error::NULL_ARG);
+            assert_eq!(crimson_string_info_get_entry(ptr::null(), 0, &mut hash, null, 0, &mut required), error::NULL_ARG);
+            assert_eq!(crimson_string_info_get_entry(h, 0, ptr::null_mut(), null, 0, &mut required), error::NULL_ARG);
+            assert_eq!(crimson_string_info_get_entry(h, 0, &mut hash, null, 0, ptr::null_mut()), error::NULL_ARG);
+            assert_eq!(crimson_string_info_get_entry(h, 0, &mut hash, null, 4, &mut required), error::NULL_ARG);
+            crimson_string_info_free(h);
+            crimson_string_info_free(ptr::null_mut());
+        }
+    }
 }

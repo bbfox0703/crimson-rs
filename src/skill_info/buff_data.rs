@@ -409,4 +409,36 @@ mod tests {
         assert_eq!(body.field_96_list, [7, 9]);
         assert_eq!(body.field_112_list, [5]);
     }
+
+    /// A base cut anywhere is an error, in every format.
+    #[test]
+    fn cut_common_base_is_an_error() {
+        use crate::skill_info::test_rows::buff;
+        let cases = [
+            (SkillFormat::NoField58, vec![60, 0, 0, 0], None),
+            (SkillFormat::WithField58, vec![60, 0, 0, 0], None),
+            (SkillFormat::InlineCondition, vec![0], None),
+            (SkillFormat::InlineCondition, vec![1, 3, 9], Some(3)),
+        ];
+        for (format, cond, len) in cases {
+            let b = &buff(format, 7, &cond, &[])[1..];
+            let mut at = 0;
+            read_common_base_with(b, &mut at, format, len).unwrap();
+            assert_eq!(at, b.len(), "{format:?}");
+            for cut in 0..b.len() {
+                assert!(read_common_base_with(&b[..cut], &mut 0, format, len).is_err(), "{format:?} cut at {cut}");
+            }
+        }
+    }
+
+    /// Only the 2.06 format has a condition to look for, and looking for one in
+    /// a base that ends before it is an error.
+    #[test]
+    fn condition_position_depends_on_format_and_length() {
+        let b = base_206(&[1, 2]);
+        assert_eq!(inline_condition_at(&b, 0, SkillFormat::WithField58).unwrap(), None);
+        let pos = inline_condition_at(&b, 0, SkillFormat::InlineCondition).unwrap().unwrap();
+        let err = inline_condition_at(&b[..pos], 0, SkillFormat::InlineCondition).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
 }

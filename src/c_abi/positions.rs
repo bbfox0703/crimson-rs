@@ -919,4 +919,335 @@ mod tests {
 
         unsafe { super::super::crimson_save_free(handle) };
     }
+
+    // ── Hand-built saves ───────────────────────────────────────────────────
+
+    use super::super::{crimson_save_free, crimson_save_load_from_file};
+    use crate::test_synthetic::{Obj, TypeSpec, Val, body, obj, save_file, u8v, u32v, u64v};
+
+    const SCHEMA: &[TypeSpec] = &[
+        ("TransformSaveData", &[("_fieldSaveDataList", "TransformFieldSaveData", 6, 0)]),
+        (
+            "TransformFieldSaveData",
+            &[("_fieldInfoKey", "FieldInfoKey", 0, 4), ("_position", "float3", 0, 12), ("_rotation", "quaternion", 0, 16)],
+        ),
+        (
+            "MercenaryClanSaveData",
+            &[("_lastFocusCharacterKey", "CharacterKey", 0, 4), ("_mercenaryDataList", "MercenarySaveData", 6, 0)],
+        ),
+        (
+            "MercenarySaveData",
+            &[
+                ("_characterKey", "CharacterKey", 0, 4),
+                ("_ownedCharacterKey", "CharacterKey", 0, 4),
+                ("_mercenaryNo", "uint64_t", 0, 8),
+                ("_isMainMercenary", "bool", 0, 1),
+                ("_spawnPosition", "float3", 0, 12),
+                ("_spawnYaw", "float", 0, 4),
+                ("_spawnFieldInfoKey", "FieldInfoKey", 0, 4),
+            ],
+        ),
+        (
+            "FieldSaveData",
+            &[("_fieldInfoKey", "FieldInfoKey", 0, 4), ("_fieldGimmickSaveDataList", "FieldGimmickSaveData", 6, 0)],
+        ),
+        (
+            "FieldGimmickSaveData",
+            &[
+                ("_fieldGimmickSaveDataKey", "uint32_t", 0, 4),
+                ("_gimmickInfoKey", "GimmickInfoKey", 0, 4),
+                ("_transform", "Transform", 0, 40),
+                ("_originSpawnTransform", "Transform", 0, 40),
+            ],
+        ),
+    ];
+
+    fn floats(v: &[f32]) -> Val {
+        Val::Raw(v.iter().flat_map(|x| x.to_le_bytes()).collect())
+    }
+
+    /// The quaternion `(x, y, z, w)` of a turn by `yaw` about the Y axis.
+    fn turn(yaw: f32) -> [f32; 4] {
+        [0.0, (yaw / 2.0).sin(), 0.0, (yaw / 2.0).cos()]
+    }
+
+    /// Scale, rotation, position: a scale that is not 1 shows if the position
+    /// is read from the front.
+    fn transform(yaw: f32, pos: [f32; 3]) -> Val {
+        floats(&[&[4.0, 5.0, 6.0][..], &turn(yaw), &pos].concat())
+    }
+
+    fn load(blocks: &[Obj]) -> *mut CrimsonSaveHandle {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), save_file(&body(SCHEMA, blocks))).unwrap();
+        let path = std::ffi::CString::new(file.path().to_str().unwrap()).unwrap();
+        let mut h: *mut CrimsonSaveHandle = ptr::null_mut();
+        assert_eq!(unsafe { crimson_save_load_from_file(path.as_ptr(), &mut h) }, error::OK);
+        h
+    }
+
+    /// Both calls of the two-call shape; the first must report the count.
+    fn positions(h: *const CrimsonSaveHandle) -> Vec<CrimsonPositionedEntityRecord> {
+        let mut count = usize::MAX;
+        let rc = unsafe { crimson_save_list_field_positions(h, ptr::null_mut(), 0, &mut count, ptr::null_mut()) };
+        assert_eq!(rc, if count == 0 { error::OK } else { error::BUFFER_TOO_SMALL });
+        let mut out = vec![empty_rec(); count];
+        let mut got = 0;
+        let rc = unsafe { crimson_save_list_field_positions(h, out.as_mut_ptr(), count, &mut got, ptr::null_mut()) };
+        assert_eq!((rc, got), (error::OK, count));
+        out
+    }
+
+    /// A third of a turn about the (1, 1, 1) diagonal takes the forward axis
+    /// (z) onto x: a quarter turn of heading.
+    #[test]
+    fn yaw_of_a_turn_about_a_slanted_axis() {
+        let yaw = yaw_from_quat([0.5; 4]);
+        assert!((yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-6, "yaw = {yaw}");
+    }
+
+    /// Everything but the yaw, which is compared with a tolerance.
+    #[allow(clippy::type_complexity)]
+    fn row(r: &CrimsonPositionedEntityRecord) -> (u32, u32, u32, u32, u32, u32, u32, u32, [f32; 3], u64) {
+        (
+            r.block_idx,
+            r.kind,
+            r.flags,
+            r.field_info_key,
+            r.character_key,
+            r.gimmick_info_key,
+            r.gimmick_save_data_key,
+            r.element_index,
+            [r.pos_x, r.pos_y, r.pos_z],
+            r.mercenary_no,
+        )
+    }
+
+    fn mercenary(fields: Vec<(&'static str, Val)>) -> Obj {
+        obj("MercenarySaveData", fields)
+    }
+
+    fn world() -> Vec<Obj> {
+        vec![
+            obj(
+                "FieldSaveData",
+                vec![
+                    ("_fieldInfoKey", u32v(31)),
+                    (
+                        "_fieldGimmickSaveDataList",
+                        Val::List(vec![
+                            // State only: no transform, no record.
+                            obj("FieldGimmickSaveData", vec![("_gimmickInfoKey", u32v(800))]),
+                            // Moved from its spawn point.
+                            obj(
+                                "FieldGimmickSaveData",
+                                vec![
+                                    ("_fieldGimmickSaveDataKey", u32v(91)),
+                                    ("_gimmickInfoKey", u32v(801)),
+                                    ("_transform", transform(-1.25, [10.0, 20.0, 30.0])),
+                                    ("_originSpawnTransform", transform(0.0, [1.0, 1.0, 1.0])),
+                                ],
+                            ),
+                            // Still where it spawned.
+                            obj(
+                                "FieldGimmickSaveData",
+                                vec![
+                                    ("_gimmickInfoKey", u32v(802)),
+                                    ("_originSpawnTransform", transform(0.75, [-7.0, 8.0, -9.0])),
+                                ],
+                            ),
+                        ]),
+                    ),
+                ],
+            ),
+            // An event-only field block.
+            obj("FieldSaveData", vec![("_fieldInfoKey", u32v(32))]),
+            obj(
+                "TransformSaveData",
+                vec![(
+                    "_fieldSaveDataList",
+                    Val::List(vec![obj(
+                        "TransformFieldSaveData",
+                        vec![
+                            ("_fieldInfoKey", u32v(33)),
+                            ("_position", floats(&[-100.5, 200.25, -300.0])),
+                            ("_rotation", floats(&turn(0.5))),
+                        ],
+                    )]),
+                )],
+            ),
+            obj(
+                "MercenaryClanSaveData",
+                vec![
+                    ("_lastFocusCharacterKey", u32v(0x0100_0004)),
+                    (
+                        "_mercenaryDataList",
+                        Val::List(vec![
+                            // Never summoned: no position.
+                            mercenary(vec![("_characterKey", u32v(6))]),
+                            mercenary(vec![
+                                ("_characterKey", u32v(0x0100_0006)),
+                                ("_mercenaryNo", u64v(1 << 33)),
+                                ("_spawnPosition", floats(&[1.0, 2.0, 3.0])),
+                                ("_spawnYaw", floats(&[2.5])),
+                                ("_spawnFieldInfoKey", u32v(34)),
+                            ]),
+                            mercenary(vec![
+                                ("_characterKey", u32v(1_000_799)),
+                                ("_ownedCharacterKey", u32v(0x0100_0001)),
+                                ("_isMainMercenary", u8v(1)),
+                                ("_spawnPosition", floats(&[4.0, 5.0, 6.0])),
+                            ]),
+                            mercenary(vec![
+                                ("_ownedCharacterKey", u32v(5001)),
+                                ("_isMainMercenary", u8v(0)),
+                                ("_spawnPosition", floats(&[7.0, 8.0, 9.0])),
+                            ]),
+                        ]),
+                    ),
+                ],
+            ),
+            // A mercenary outside the clan's list is not one of its members.
+            mercenary(vec![("_spawnPosition", floats(&[1.0, 1.0, 1.0]))]),
+        ]
+    }
+
+    /// Every kind yields its position, region, owner and heading; entities
+    /// without a position yield nothing.
+    #[test]
+    fn every_positioned_entity_is_listed() {
+        use position_flags::*;
+        use position_kind::*;
+        let h = load(&world());
+        let records = positions(h);
+        let found: Vec<_> = records.iter().map(row).collect();
+        assert_eq!(
+            found,
+            [
+                (0, GIMMICK, 0, 31, 0, 801, 91, 1, [10.0, 20.0, 30.0], 0),
+                (0, GIMMICK, FROM_ORIGIN_TRANSFORM, 31, 0, 802, 0, 2, [-7.0, 8.0, -9.0], 0),
+                (2, ACTIVE_CHAR, IS_PLAYER_OWNED, 33, 4, 0, 0, 0, [-100.5, 200.25, -300.0], 0),
+                (3, MERCENARY, IS_PLAYER_OWNED, 34, 6, 0, 0, 1, [1.0, 2.0, 3.0], 1 << 33),
+                (3, MERCENARY, IS_PLAYER_OWNED | IS_MAIN_MERCENARY, 0, 1_000_799, 0, 0, 2, [4.0, 5.0, 6.0], 0),
+                (3, MERCENARY, 0, 0, 0, 0, 0, 3, [7.0, 8.0, 9.0], 0),
+            ]
+        );
+        for (r, yaw) in records.iter().zip([-1.25, 0.75, 0.5, 2.5, 0.0, 0.0]) {
+            assert!((r.yaw - yaw).abs() < 1e-5, "yaw {} should be {yaw}", r.yaw);
+        }
+        unsafe { crimson_save_free(h) };
+    }
+
+    /// The version stamp is the save's mutation counter, and a short buffer is
+    /// refused with the real count and left untouched.
+    #[test]
+    fn short_buffer_is_refused_and_the_version_stamped() {
+        let h = load(&world());
+        unsafe { (*h).mutation_version = 12 };
+        let mut buf = vec![empty_rec(); 5];
+        let (mut count, mut version) = (0, 0);
+        let rc = unsafe {
+            crimson_save_list_field_positions(h, buf.as_mut_ptr(), buf.len(), &mut count, &mut version)
+        };
+        assert_eq!((rc, count, version), (error::BUFFER_TOO_SMALL, 6, 12));
+        assert!(buf.iter().all(|r| r.kind == u32::MAX));
+
+        let rc = unsafe { crimson_save_list_field_positions(h, ptr::null_mut(), 1, &mut count, ptr::null_mut()) };
+        assert_eq!(rc, error::NULL_ARG);
+        let rc =
+            unsafe { crimson_save_list_field_positions(h, ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut()) };
+        assert_eq!(rc, error::NULL_ARG);
+        unsafe { crimson_save_free(h) };
+    }
+
+    /// An active character without a rotation faces yaw 0, and without the
+    /// clan block its character is unknown.
+    #[test]
+    fn active_character_defaults() {
+        let field = obj("TransformFieldSaveData", vec![("_position", floats(&[1.0, 2.0, 3.0]))]);
+        let without_position = obj("TransformFieldSaveData", vec![("_fieldInfoKey", u32v(1))]);
+        let h = load(&[obj("TransformSaveData", vec![("_fieldSaveDataList", Val::List(vec![without_position, field]))])]);
+        let records = positions(h);
+        assert_eq!(records.len(), 1);
+        let expected =
+            (0, position_kind::ACTIVE_CHAR, position_flags::IS_PLAYER_OWNED, 0, 0, 0, 0, 1, [1.0, 2.0, 3.0], 0);
+        assert_eq!((row(&records[0]), records[0].yaw), (expected, 0.0));
+        unsafe { crimson_save_free(h) };
+    }
+
+    /// Absent and undecodable lists yield no records, and a save without any
+    /// position is `OK` on the sizing call.
+    #[test]
+    fn absent_and_unreadable_lists_yield_nothing() {
+        let classes = [
+            ("TransformSaveData", "_fieldSaveDataList"),
+            ("MercenaryClanSaveData", "_mercenaryDataList"),
+            ("FieldSaveData", "_fieldGimmickSaveDataList"),
+        ];
+        let absent: Vec<Obj> = classes.iter().map(|(c, _)| obj(c, vec![])).collect();
+        let bad: Vec<Obj> = classes.iter().map(|(c, l)| obj(c, vec![(*l, Val::Verbatim(vec![0xFF; 30]))])).collect();
+        for blocks in [absent, bad] {
+            let h = load(&blocks);
+            assert_eq!(unsafe { (*h).blocks.len() }, 3);
+            assert!(positions(h).is_empty());
+            unsafe { crimson_save_free(h) };
+        }
+    }
+
+    /// Fields that carry the expected name under another type are ignored
+    /// rather than reinterpreted.
+    #[test]
+    fn fields_of_another_type_are_ignored() {
+        let schema: &[TypeSpec] = &[
+            (
+                "MercenaryClanSaveData",
+                &[("_lastFocusCharacterKey", "uint64_t", 0, 8), ("_mercenaryDataList", "MercenarySaveData", 6, 0)],
+            ),
+            (
+                "MercenarySaveData",
+                &[
+                    ("_characterKey", "uint16_t", 0, 2),
+                    ("_mercenaryNo", "uint32_t", 0, 4),
+                    ("_spawnPosition", "float3", 0, 12),
+                    ("_spawnYaw", "uint32_t", 0, 4),
+                ],
+            ),
+            ("TransformSaveData", &[("_fieldSaveDataList", "TransformFieldSaveData", 6, 0)]),
+            ("TransformFieldSaveData", &[("_position", "float3", 0, 12), ("_rotation", "uint4", 0, 16)]),
+            ("FieldSaveData", &[("_fieldGimmickSaveDataList", "FieldGimmickSaveData", 6, 0)]),
+            ("FieldGimmickSaveData", &[("_transform", "float4", 0, 16)]),
+        ];
+        let merc = obj(
+            "MercenarySaveData",
+            vec![
+                ("_characterKey", Val::Raw(vec![6, 0])),
+                ("_mercenaryNo", u32v(5)),
+                ("_spawnPosition", floats(&[1.0, 2.0, 3.0])),
+                ("_spawnYaw", u32v(9)),
+            ],
+        );
+        let field =
+            obj("TransformFieldSaveData", vec![("_position", floats(&[4.0, 5.0, 6.0])), ("_rotation", Val::Raw(vec![1; 16]))]);
+        let gimmick = obj("FieldGimmickSaveData", vec![("_transform", floats(&[1.0; 4]))]);
+        let raw = body(
+            schema,
+            &[
+                obj(
+                    "MercenaryClanSaveData",
+                    vec![("_lastFocusCharacterKey", u64v(4)), ("_mercenaryDataList", Val::List(vec![merc]))],
+                ),
+                obj("TransformSaveData", vec![("_fieldSaveDataList", Val::List(vec![field]))]),
+                obj("FieldSaveData", vec![("_fieldGimmickSaveDataList", Val::List(vec![gimmick]))]),
+            ],
+        );
+        let h = load(&world());
+        let parsed = crate::save::Body::parse(&raw).unwrap();
+        unsafe { (*h).blocks = parsed.decode_blocks(&raw) };
+        let records = positions(h);
+        assert_eq!(records.len(), 2);
+        assert_eq!((records[0].character_key, records[0].mercenary_no, records[0].yaw), (0, 0, 0.0));
+        assert_eq!((records[0].pos_x, records[0].flags), (1.0, 0));
+        assert_eq!((records[1].character_key, records[1].pos_z, records[1].yaw), (0, 6.0, 0.0));
+        unsafe { crimson_save_free(h) };
+    }
 }

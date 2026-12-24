@@ -935,4 +935,44 @@ mod tests {
             drift.join("\n")
         );
     }
+
+    /// A name that is not UTF-8 is a bad argument, not an unknown name.
+    #[test]
+    fn names_that_are_not_utf8_are_refused() {
+        let bad = c"\xFF".as_ptr();
+        let (mut req, mut count) = (9usize, 9u32);
+        unsafe {
+            assert_eq!(crimson_side_quest_faction_for_quest(bad, ptr::null_mut(), 0, &mut req), error::INVALID_PATH);
+            assert_eq!(req, 0);
+            assert_eq!(crimson_side_quest_quest_count_for_faction(bad, &mut count), error::INVALID_PATH);
+            assert_eq!(count, 0);
+            req = 9;
+            assert_eq!(
+                crimson_side_quest_quest_at_for_faction(bad, 0, ptr::null_mut(), 0, &mut req),
+                error::INVALID_PATH
+            );
+            assert_eq!(req, 0);
+        }
+    }
+
+    /// A buffer may be null only with length 0, and both sizes of `get_entry`
+    /// must be there.
+    #[test]
+    fn a_length_without_a_buffer_is_refused() {
+        let null = ptr::null_mut::<u8>();
+        let (mut a, mut b) = (0usize, 0usize);
+        unsafe {
+            for (quest_len, faction_len) in [(1, 0), (0, 1)] {
+                let rc = crimson_side_quest_table_get_entry(0, null, quest_len, &mut a, null, faction_len, &mut b);
+                assert_eq!(rc, error::NULL_ARG);
+            }
+            let none = ptr::null_mut();
+            assert_eq!(crimson_side_quest_table_get_entry(0, null, 0, none, null, 0, &mut b), error::NULL_ARG);
+            assert_eq!(crimson_side_quest_table_get_entry(0, null, 0, &mut a, null, 0, none), error::NULL_ARG);
+            let quest = c"Record of the Greymanes".as_ptr();
+            assert_eq!(crimson_side_quest_faction_for_quest(quest, null, 4, &mut a), error::NULL_ARG);
+            let faction = c"Scattered Embers".as_ptr();
+            assert_eq!(crimson_side_quest_quest_at_for_faction(faction, 0, null, 4, &mut a), error::NULL_ARG);
+        }
+    }
 }

@@ -51,6 +51,8 @@ pub mod item_part_prefab;
 pub mod iteminfo;
 pub mod knowledge_info;
 #[cfg(test)]
+mod bridge_tests;
+#[cfg(test)]
 mod live_titles;
 pub mod main_quest_chapter;
 pub mod mercenary_info;
@@ -66,6 +68,8 @@ pub mod quest_info;
 pub mod region_info;
 pub mod reserve_slot_info;
 pub mod royal_supply_info;
+#[cfg(test)]
+mod save_abi_tests;
 pub mod side_quest_faction;
 pub mod skill_info;
 pub mod stage_info;

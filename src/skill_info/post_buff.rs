@@ -415,4 +415,59 @@ mod tests {
         let err = read_post_buff_tail(&b, &mut 0, &mut PostBuff::default()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
     }
+
+    /// Two zeroed graphs, then five empty lists, the battery stat, two empty
+    /// lists, two empty texts and the video path.
+    fn empty_tail() -> Vec<u8> {
+        vec![0; 28 + 28 + 5 * 4 + 8 + 2 * 4 + 2 * 4 + 4]
+    }
+
+    /// [`empty_tail`] with `count` at `at` and that many `size`-byte elements
+    /// of `fill` behind it.
+    fn tail_with(at: usize, count: u32, size: usize, fill: u8) -> Vec<u8> {
+        let mut b = empty_tail();
+        b[at..at + 4].copy_from_slice(&count.to_le_bytes());
+        b.splice(at + 4..at + 4, vec![fill; count as usize * size]);
+        b
+    }
+
+    /// Each list takes up to 50 elements of its own size, each text up to 2000
+    /// bytes, and one more is refused.
+    #[test]
+    fn validator_caps_every_list_and_text() {
+        let lists = [(56, 4), (60, 4), (64, 22), (68, 12), (72, 22), (84, 4), (88, 2)];
+        for (at, size) in lists {
+            let full = tail_with(at, 50, size, 0);
+            assert_eq!(try_parse_post_buff_end(&full, 0), Some(full.len()), "list at {at}");
+            assert_eq!(try_parse_post_buff_end(&tail_with(at, 51, size, 0), 0), None, "list at {at}");
+        }
+        for at in [92, 96] {
+            let full = tail_with(at, 2000, 1, b'a');
+            assert_eq!(try_parse_post_buff_end(&full, 0), Some(full.len()), "text at {at}");
+            assert_eq!(try_parse_post_buff_end(&tail_with(at, 2001, 1, b'a'), 0), None, "text at {at}");
+            assert_eq!(try_parse_post_buff_end(&tail_with(at, 3, 1, 0xFF), 0), None, "text at {at} not UTF-8");
+        }
+    }
+
+    /// The validator and the reader agree that a cut tail is no tail, and the
+    /// validator starts where it is told to.
+    #[test]
+    fn cut_tail_is_refused_at_every_length() {
+        let t = crate::skill_info::test_rows::tail();
+        for cut in 0..t.len() {
+            assert_eq!(try_parse_post_buff_end(&t[..cut], 0), None, "cut at {cut}");
+            assert!(read_post_buff_tail(&t[..cut], &mut 0, &mut PostBuff::default()).is_err(), "cut at {cut}");
+        }
+        let shifted = [&[0xF7u8; 5][..], &t[..], &[1, 2]].concat();
+        assert_eq!(try_parse_post_buff_end(&shifted, 5), Some(5 + t.len()));
+    }
+
+    /// A count is checked against the size of its elements, not only against
+    /// the bytes left.
+    #[test]
+    fn list_count_is_checked_against_the_element_size() {
+        let data = [2, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(read_count(&data, &mut 0, 4).unwrap(), 2);
+        assert_eq!(read_count(&data, &mut 0, 5).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
 }

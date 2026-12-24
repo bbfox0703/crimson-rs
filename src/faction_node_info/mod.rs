@@ -188,4 +188,28 @@ mod tests {
             );
         }
     }
+
+    /// The knowledge key's place follows the layout the table came in: 8 bytes
+    /// after the row head on 2.06, 11 bytes after it in the older layout.
+    #[test]
+    fn knowledge_key_is_read_at_each_layouts_offset() {
+        use crate::test_synthetic::{row, table_206, table_legacy};
+        // Every 4-byte window reads a different value.
+        let rest: Vec<u8> = (1..=20).collect();
+        let rows = [row(1_000_044, "Node_Castle", rest)];
+        let key = |(body, header): (Vec<u8>, Vec<u8>)| parse_faction_node_info_lossy(&body, &header)[0].knowledge_key;
+        assert_eq!(key(table_206(&rows, 2, 4)), u32::from_le_bytes([9, 10, 11, 12]));
+        assert_eq!(key(table_legacy(&rows, 2, 4)), u32::from_le_bytes([12, 13, 14, 15]));
+    }
+
+    /// The field is not read out of the next row.
+    #[test]
+    fn row_too_short_for_the_knowledge_key_has_none() {
+        use crate::test_synthetic::{row, table_206};
+        let (body, header) =
+            table_206(&[row(1, "Node_Short", [7; 11]), row(2, "Node_Whole", [7; 12])], 2, 4);
+        let keys: Vec<u32> =
+            parse_faction_node_info_lossy(&body, &header).iter().map(|e| e.knowledge_key).collect();
+        assert_eq!(keys, [0, 0x0707_0707]);
+    }
 }

@@ -529,3 +529,131 @@ mod cstring_tests {
         assert!(matches!(CString::read_from(&ok, &mut off).unwrap().data, std::borrow::Cow::Borrowed("hi")));
     }
 }
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+    use crate::binary::codec_check::{check, error_kind, framed};
+    use crate::test_synthetic::lp;
+    use std::io::ErrorKind;
+
+    /// `[u32 byte length][bytes]`: the length counts bytes, not characters, and
+    /// there is no terminator.
+    #[test]
+    fn cstring_is_length_prefixed_without_a_terminator() {
+        let leaves = [("row.__len__", 4, "CString.len"), ("row", 6, "CString")];
+        let buf = framed(&[6, 0, 0, 0, b'h', 0xC3, 0xA9, b'l', b'l', b'o']);
+        let s: CString = check(&buf, &leaves);
+        assert_eq!((s.length, s.as_str(), s.as_bytes()), (6, "héllo", "héllo".as_bytes()));
+
+        // Not UTF-8: a lossy copy for display, the original bytes for writing.
+        let buf = framed(&[6, 0, 0, 0, b'a', 0xFF, b'b', 0xFE, b'c', b'd']);
+        let s: CString = check(&buf, &leaves);
+        assert_eq!((s.as_str(), s.as_bytes()), ("a\u{FFFD}b\u{FFFD}cd", &buf[7..13]));
+
+        assert_eq!(error_kind::<CString>(&u32::MAX.to_le_bytes()), ErrorKind::UnexpectedEof);
+    }
+
+    /// The name sits in the table's header, so it takes no bytes of the row.
+    #[test]
+    fn header_name_occupies_no_bytes() {
+        let buf = framed(&[]);
+        let name: HeaderName = check(&buf, &[]);
+        assert_eq!(name.data, "");
+        let mut out = Vec::new();
+        HeaderName { data: "Filled_In" }.write_to(&mut out).unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn carray_is_a_count_and_its_elements() {
+        let buf = framed(&[&[2, 0, 0, 0][..], &lp("ab"), &lp("")].concat());
+        let list: CArray<CString> = check(
+            &buf,
+            &[
+                ("row.__count__", 4, "CArray.count"),
+                ("row[0].__len__", 4, "CString.len"),
+                ("row[0]", 2, "CString"),
+                ("row[1].__len__", 4, "CString.len"),
+                ("row[1]", 0, "CString"),
+            ],
+        );
+        assert_eq!(list.items.iter().map(CString::as_str).collect::<Vec<_>>(), ["ab", ""]);
+        let empty: CArray<u64> = check(&framed(&[0; 4]), &[("row.__count__", 4, "CArray.count")]);
+        assert!(empty.items.is_empty());
+    }
+
+    /// Every element takes a byte or more, so a count past the bytes left is
+    /// refused before anything is reserved; a count that fits but whose
+    /// elements do not runs out of data.
+    #[test]
+    fn carray_count_past_the_data_is_refused() {
+        assert_eq!(error_kind::<CArray<u8>>(&[3, 0, 0, 0, 1, 2]), ErrorKind::InvalidData);
+        assert_eq!(error_kind::<CArray<u8>>(&u32::MAX.to_le_bytes()), ErrorKind::InvalidData);
+        assert_eq!(error_kind::<CArray<u16>>(&[2, 0, 0, 0, 1, 2]), ErrorKind::UnexpectedEof);
+    }
+
+    /// An empty flagged list is the lone `0x00`; a filled one is `0x01` and the
+    /// counted list.
+    #[test]
+    fn flagged_array_has_a_presence_byte() {
+        let empty: CFlaggedArray<u16> = check(&framed(&[0]), &[("row.__tag__", 1, "CFlaggedArray.tag")]);
+        assert!(empty.items.is_empty());
+        let filled: CFlaggedArray<u16> = check(
+            &framed(&[1, 2, 0, 0, 0, 5, 0, 6, 0]),
+            &[
+                ("row.__tag__", 1, "CFlaggedArray.tag"),
+                ("row.__count__", 4, "CArray.count"),
+                ("row[0]", 2, "u16"),
+                ("row[1]", 2, "u16"),
+            ],
+        );
+        assert_eq!(filled.items, [5, 6]);
+    }
+
+    #[test]
+    fn optional_has_a_presence_byte() {
+        let none: COptional<u32> = check(&framed(&[0]), &[("row.__tag__", 1, "COptional.tag")]);
+        assert_eq!(none.value, None);
+        let some: COptional<u32> =
+            check(&framed(&[1, 4, 3, 2, 1]), &[("row.__tag__", 1, "COptional.tag"), ("row", 4, "u32")]);
+        assert_eq!(some.value, Some(0x0102_0304));
+    }
+
+    /// Bytes that would not write back the same are refused: a presence byte
+    /// other than 0 and 1, and a list that is flagged present but empty.
+    #[test]
+    fn presence_bytes_that_cannot_round_trip_are_refused() {
+        assert_eq!(error_kind::<COptional<u8>>(&[2, 7]), ErrorKind::InvalidData);
+        assert_eq!(error_kind::<CFlaggedArray<u8>>(&[0xFF, 1, 0, 0, 0, 7]), ErrorKind::InvalidData);
+        assert_eq!(error_kind::<CFlaggedArray<u8>>(&[1, 0, 0, 0, 0]), ErrorKind::InvalidData);
+        let err = COptional::<u8>::read_from(&[0, 0x40], &mut 1).unwrap_err().to_string();
+        assert!(err.contains("0x40 at offset 1"), "{err}");
+    }
+
+    const LOCALIZED: [(&str, usize, &str); 4] = [
+        ("row.category", 1, "u8"),
+        ("row.index", 8, "u64"),
+        ("row.default.__len__", 4, "CString.len"),
+        ("row.default", 2, "CString"),
+    ];
+
+    /// The plain form always stores index and default; the optional one stores
+    /// them when the category is not 0.
+    #[test]
+    fn localizable_strings_store_index_and_default() {
+        let bytes = |category: u8| [&[category, 0x15, 0xCD, 0x5B, 7, 0, 0, 0, 0][..], &lp("Ax")].concat();
+        for category in [0, 3] {
+            let buf = framed(&bytes(category));
+            let s: LocalizableString = check(&buf, &LOCALIZED);
+            assert_eq!((s.category, s.index, s.default.as_str()), (category, 123_456_789, "Ax"));
+        }
+        let buf = framed(&bytes(3));
+        let s: OptLocalizableString = check(&buf, &LOCALIZED);
+        assert_eq!((s.category, s.index, s.default.as_str()), (3, 123_456_789, "Ax"));
+
+        let buf = framed(&[0]);
+        let s: OptLocalizableString = check(&buf, &LOCALIZED[..1]);
+        assert_eq!((s.category, s.index, s.default.as_str()), (0, 0, ""));
+    }
+}

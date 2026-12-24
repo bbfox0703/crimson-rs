@@ -25,6 +25,80 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-24 — Inserting into an emptied object list writes its count where the game does
+
+Fixes bug 1 of the entry below. A list with no elements has an all-zero header, which the decoder
+labelled `zero4_count_u32`; the insert paths then wrote the new count at byte +4 instead of +1. The
+decoder now labels a header with count 0 `zero1_count_u24`, so every insert path is right at once.
+
+- **Which position is right:** in 80 real saves (the private fixtures and this PC's live saves) all
+  430,387 object lists are `zero1_count_u24` and none is `zero4_count_u32`. None is empty either: the
+  game marks such a list absent.
+- **Who was affected:** a list our own edits had emptied, then filled again by
+  `crimson_save_transplant_list_element`, `crimson_save_list_insert_element` or
+  `crimson_save_list_insert_element_template`. Each failed the new test before the fix, on a list emptied
+  by a remove and on one empty at load. Our decoder read the result back, so no call reported it. Inside
+  one deferred batch the old label was kept and the count was right.
+- **Not established:** what the game does with a save holding the wrong count, or with a present, empty
+  list, which removing the last element still leaves. Neither was tried in the game.
+- **Visible change:** the block JSON and the Python dict name an empty list's variant `zero1_count_u24`.
+- **Tests:** 1,026 passed, 0 failed, 48 ignored, with the live 2.07.03 install and without it.
+- **CrimsonAtomtic:** refresh the vendored copy; no API change. A save already written with a wrong count
+  is not repaired by loading it.
+
+## 2026-12-24 — Tests for the code CI never ran: production line coverage 31.6% → 99.1% without the game
+
+Test code only; no production code changed.
+
+- **Why:** most tests need the live install or the private saves and return early without them, so a
+  green CI said little. Measured with `-C instrument-coverage`, lines in test code left out: of 17,971
+  production lines (`--features c_abi`) a run without install, fixtures and live saves reached 5,683
+  (31.6%), and a run with all of them 14,027 (78.1%). `c_abi/mod.rs` (7.7%), the save decoder and
+  encoder, iteminfo and the table bridges were the largest gaps.
+- **What:** `src/test_synthetic.rs` writes static-info tables (2.06 and older row heads) and save files
+  by hand from the documented layouts, without the crate's encoders. 568 new tests use it or stand alone, in the
+  modules they test and in `c_abi/save_abi_tests.rs`, `c_abi/bridge_tests.rs`,
+  `item_info/test_rows.rs` and `skill_info/test_rows.rs`. Coverage is now 17,802 lines (99.1%) without
+  the install and 17,840 (99.3%) with it.
+- **Checked by mutation:** 253 deliberate faults in the newly covered code. 170 were caught at once; the
+  tests were strengthened for the rest, except faults that change nothing observable and three left on
+  purpose: the source of `inventory_key` for two record kinds (the doc and the code disagree) and one
+  term of `yaw_from_quat` that shows only on tilted rotations.
+- **Left uncovered:** 169 lines, mostly `gamedata_layout.rs` (reads the install), errors that need more
+  than 4 GiB of input, and defensive branches. The Python bindings (`python.rs`, `python_traits.rs`) are
+  not in these numbers: no test compiles them.
+- **Bugs found, reproduced, not fixed and not pinned by a test:**
+  1. **Inserting into an empty object list writes the count in the wrong place.** The all-zero header of
+     a present, empty list is classified `zero4_count_u32`, so `update_object_list_count_in_header` puts
+     the count at byte +4 instead of +1. Remove a list's only item and transplant it back: the body
+     differs from the original in those two bytes. Our decoder reads it back as one element; a reader of
+     tag + u32 count sees 16,777,216. Reproduced with `crimson_save_transplant_list_element`; the insert
+     and element-template paths use the same helper and were not run. Not tried in the game.
+  2. `crimson_save_transplant_list_element` returns OK with shifted values when the target save declares
+     a field narrower than the source does; the doc promises `MUTATION_INVALID`.
+  3. `crimson_item_part_prefab_load_*` returns OK with 0 items when the dye slot table does not parse,
+     and `*_merge_dlc_from_bytes` returns OK with `added` 0 when a DLC table lists rows but none parse.
+     Both would hide a layout drift.
+  4. `PackGroupBuilder`: two sibling names that differ inside a multi-byte character panic; a leading
+     `/`, a 255-byte directory segment below the root, or an empty file after a chunk larger than the
+     limit builds a PAMT that does not parse; a group of only empty files is refused as "no files".
+  5. Encoder, on bodies no known save has: a list element whose payload is away from its wrapper is
+     re-emitted twice; an offset hidden in pad goes stale when two edits keep the block's length; an
+     implausible mask byte count is replaced.
+  6. Low: `compute_undecoded_ranges` can report a range outside its block; one bad row offset also drops
+     the valid row before it (`entry_ranges`); a short `globalgameevent` row reads into the next one;
+     two skill buff-tail heuristics (an old-format table whose first buff is null, an unseen buff type);
+     a pre-2.06 palette of one color loses its condition; `crimson_paver_read_from_file` returns `IO`
+     where the bytes variant returns `BODY_PARSE`; `decrypt_pack_entry` refuses the last block before the
+     counter wraps.
+- **Tests:** 1,024 passed, 0 failed, 48 ignored, with the live 2.07.03 install and without it. Not run on
+  Linux, which is what CI uses.
+- **To measure again:** `rustup component add llvm-tools`, build with
+  `RUSTFLAGS="-C target-feature=+crt-static -C instrument-coverage"` into its own `CARGO_TARGET_DIR`, run
+  the test exe with `CRIMSON_GAME_ROOT`, `CRIMSON_FIXTURES_DIR` and `LOCALAPPDATA` set to a folder that
+  does not exist, then `llvm-profdata merge` and `llvm-cov export -format=lcov`.
+- **CrimsonAtomtic:** nothing to do for this change. Bug 1 can affect a save it edits; it needs the fix.
+
 ## 2026-12-17 — 2.07.03: the item-remove script works in the game
 
 Correction to the "Not established" line of the 2.07.03 entry below: the maintainer ran

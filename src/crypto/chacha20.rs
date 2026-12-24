@@ -86,4 +86,19 @@ mod tests {
         // Only the filename after the last '/' feeds the nonce.
         assert_eq!(super::decrypt_pack_entry(b"crimson-rs chacha20 kat", &[2, 14, 97], "other/icon.dds").unwrap(), out);
     }
+
+    /// The filename's hash is the first block's counter, and this name hashes
+    /// to 5 below 2^32. Data that stays clear of the wrap is processed; data
+    /// that would run past it is an error, not a panic inside the cipher.
+    #[test]
+    fn data_past_the_block_counter_is_an_error() {
+        let path = "data/file8443640.dat";
+        assert_eq!(crate::crypto::checksum::calculate_checksum(b"file8443640.dat"), 0xFFFF_FFFB);
+        let four_blocks = vec![0x5A; 4 * 64];
+        let out = super::encrypt_pack_entry(&four_blocks, &[0, 0, 0], path).unwrap();
+        assert_ne!(out, four_blocks);
+        assert_eq!(super::decrypt_pack_entry(&out, &[0, 0, 0], path).unwrap(), four_blocks);
+        let err = super::decrypt_pack_entry(&[0x5A; 5 * 64 + 1], &[0, 0, 0], path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    }
 }

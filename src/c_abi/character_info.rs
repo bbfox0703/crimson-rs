@@ -8150,3 +8150,365 @@ mod hashed_key_tests {
         unsafe { crimson_characterinfo_free(h) };
     }
 }
+
+#[cfg(test)]
+mod synthetic_tests {
+    //! The bridge over hand-built tables: no install needed.
+
+    use super::super::part_prefab_dye_slot_info::synthetic_tests::{bad_path, c_path, text};
+    use super::*;
+    use crate::c_abi::paloc::{crimson_paloc_free, crimson_paloc_load_from_bytes};
+    use crate::character_info::test_rows::{FACTION_2_06, FACTION_PRE_2_06, rest};
+    use crate::test_synthetic::{lp, row, table_206, table_legacy};
+    use std::ptr;
+
+    const HERO: u32 = 1;
+    const GUARD: u32 = 0x0f4d;
+    /// A row key that uses all 32 bits.
+    const HASHED: u32 = 0x7739_5fed;
+    const LONER: u32 = 9;
+
+    /// The key repeats on the last row.
+    fn table() -> (Vec<u8>, Vec<u8>) {
+        let r = |faction, m| rest(FACTION_2_06, faction, m);
+        table_206(
+            &[
+                row(HERO as u64, "Test_Hero", r(500, false)),
+                row(GUARD as u64, "Test_Guard", r(500, true)),
+                row(HASHED as u64, "Test_Noble_1", r(600, true)),
+                row(LONER as u64, "Test_Loner", r(0, false)),
+                row(HERO as u64, "Test_Repeat", r(700, true)),
+            ],
+            2,
+            4,
+        )
+    }
+
+    fn load((body, header): &(Vec<u8>, Vec<u8>)) -> (i32, *mut CrimsonCharacterInfoHandle) {
+        let mut h = ptr::dangling_mut();
+        let rc = unsafe {
+            crimson_characterinfo_load_from_bytes_with_header(
+                body.as_ptr(), body.len(), header.as_ptr(), header.len(), &mut h,
+            )
+        };
+        (rc, h)
+    }
+
+    /// A PALOC of `(row key, namespace, text)` entries.
+    fn paloc(entries: &[(u32, u32, &str)]) -> *mut CrimsonPalocHandle {
+        let mut b = Vec::new();
+        for &(key, lo32, value) in entries {
+            b.extend([0u8; 8]);
+            b.extend(lp(&((u64::from(key) << 32) + u64::from(lo32)).to_string()));
+            b.extend(lp(value));
+        }
+        b.extend((entries.len() as u32).to_le_bytes());
+        let mut p = ptr::null_mut();
+        assert_eq!(unsafe { crimson_paloc_load_from_bytes(b.as_ptr(), b.len(), &mut p) }, error::OK);
+        p
+    }
+
+    fn num(get: impl Fn(*mut u32) -> i32) -> (i32, u32) {
+        let mut v = u32::MAX;
+        let rc = get(&mut v);
+        (rc, v)
+    }
+
+    fn name_of(h: *const CrimsonCharacterInfoHandle, key: u32) -> Result<String, i32> {
+        text(|b, n, r| unsafe { crimson_characterinfo_lookup_string_key(h, key, b, n, r) })
+    }
+
+    fn entry_of(h: *const CrimsonCharacterInfoHandle, idx: u32) -> (u32, Result<String, i32>) {
+        let key = std::cell::Cell::new(u32::MAX);
+        let name = text(|b, n, r| unsafe { crimson_characterinfo_get_entry(h, idx, key.as_ptr(), b, n, r) });
+        (key.get(), name)
+    }
+
+    #[test]
+    fn a_save_key_reaches_its_row_with_and_without_the_cat_byte() {
+        let (rc, h) = load(&table());
+        assert_eq!(rc, error::OK);
+        assert_eq!(name_of(h, HERO).as_deref(), Ok("Test_Hero"));
+        assert_eq!(name_of(h, 0x0a00_0000 | HERO).as_deref(), Ok("Test_Hero"));
+        assert_eq!(name_of(h, 0xfe00_0000 | GUARD).as_deref(), Ok("Test_Guard"));
+        // A hashed key is a row by itself; its low 24 bits are not.
+        assert_eq!(name_of(h, HASHED).as_deref(), Ok("Test_Noble_1"));
+        assert_eq!(name_of(h, HASHED & 0x00ff_ffff), Err(error::NOT_FOUND));
+        assert_eq!(name_of(h, 2), Err(error::NOT_FOUND));
+
+        assert_eq!(num(|o| unsafe { crimson_characterinfo_entry_count(h, o) }), (error::OK, 4));
+        assert_eq!(entry_of(h, 0), (HERO, Ok("Test_Hero".into())));
+        assert_eq!(entry_of(h, 2), (HASHED, Ok("Test_Noble_1".into())));
+        assert_eq!(entry_of(h, 4), (0, Err(error::OUT_OF_RANGE)));
+        unsafe { crimson_characterinfo_free(h) };
+    }
+
+    #[test]
+    fn faction_and_marriage_read_from_the_row() {
+        let (_, h) = load(&table());
+        unsafe {
+            let faction = |k| num(|o| crimson_characterinfo_lookup_faction_key(h, k, o));
+            // The repeated row's 700 does not replace the first row's 500.
+            assert_eq!(faction(0x0a00_0000 | HERO), (error::OK, 500));
+            assert_eq!(faction(HASHED), (error::OK, 600));
+            assert_eq!(faction(LONER), (error::OK, 0));
+            assert_eq!(faction(2), (error::NOT_FOUND, 0));
+
+            let members = |f| num(|o| crimson_characterinfo_faction_member_count(h, f, o));
+            assert_eq!([members(500), members(600), members(0)], [(error::OK, 2), (error::OK, 1), (error::OK, 1)]);
+            assert_eq!(members(700), (error::OK, 0));
+
+            let marriageable = |k| {
+                let mut m = 0xAAu8;
+                (crimson_characterinfo_lookup_marriageable(h, k, &mut m), m)
+            };
+            assert_eq!(marriageable(0x0700_0000 | GUARD), (error::OK, 1));
+            assert_eq!(marriageable(HASHED), (error::OK, 1));
+            assert_eq!(marriageable(HERO), (error::OK, 0));
+            assert_eq!(marriageable(2), (error::NOT_FOUND, 0));
+            crimson_characterinfo_free(h);
+        }
+    }
+
+    #[test]
+    fn display_name_uses_the_row_key_as_the_paloc_high_half() {
+        let (_, h) = load(&table());
+        let p = paloc(&[
+            (HERO, CHARACTER_DISPLAY_NAME_LO32, "Hero"),
+            (HERO, 0x31, "The Brave"),
+            (HASHED, CHARACTER_DISPLAY_NAME_LO32, "Noble"),
+            (77, CHARACTER_DISPLAY_NAME_LO32, "Not In The Table"),
+        ]);
+        let name = |k, lo32| {
+            text(|b, n, r| unsafe { crimson_characterinfo_lookup_display_name(h, p, k, lo32, b, n, r) })
+        };
+        assert_eq!(name(0x0a00_0000 | HERO, 0x30).as_deref(), Ok("Hero"));
+        assert_eq!(name(HERO, 0x31).as_deref(), Ok("The Brave"));
+        assert_eq!(name(HASHED, 0x30).as_deref(), Ok("Noble"));
+        // A key without a row falls back to its low 24 bits.
+        assert_eq!(name(0x0300_0000 | 77, 0x30).as_deref(), Ok("Not In The Table"));
+        assert_eq!(name(GUARD, 0x30), Err(error::NOT_FOUND));
+        unsafe {
+            crimson_paloc_free(p);
+            crimson_characterinfo_free(h);
+        }
+    }
+
+    /// `(path, score)`, or the error, for a NUL-separated portrait list.
+    fn portrait(
+        h: *const CrimsonCharacterInfoHandle,
+        p: *const CrimsonPalocHandle,
+        key: u32,
+        list: &[u8],
+    ) -> (Result<String, i32>, i32) {
+        let score = std::cell::Cell::new(-1);
+        let path = text(|b, n, r| unsafe {
+            crimson_characterinfo_resolve_portrait(h, p, key, list.as_ptr(), list.len(), b, n, r, score.as_ptr())
+        });
+        (path, score.get())
+    }
+
+    fn list(paths: &[&str]) -> Vec<u8> {
+        paths.iter().flat_map(|p| p.bytes().chain([0])).collect()
+    }
+
+    #[test]
+    fn portrait_match_weighs_the_display_name_over_the_internal_one() {
+        let (_, h) = load(&table());
+        let p = paloc(&[(HERO, 0x30, "Sir Roland"), (77, 0x30, "Mira")]);
+        let by_internal = "ui/cd_portraitimage_nhm_test_hero.dds";
+        let by_display = "ui/cd_portraitimage_character_Sir_Roland.dds";
+        let by_display_tail = "ui/cd_portraitimage_chracter_old_sir_roland.dds";
+        let found = |path: &str, score| (Ok(path.to_string()), score);
+
+        // The internal name matches exactly, at half weight.
+        assert_eq!(portrait(h, p, HERO, &list(&[by_internal])), found(by_internal, 50));
+        // A partial display match outranks it, an exact one outranks both.
+        assert_eq!(portrait(h, p, HERO, &list(&[by_internal, by_display_tail])), found(by_display_tail, 80));
+        let all = list(&[by_internal, by_display_tail, by_display]);
+        assert_eq!(portrait(h, p, 0x0a00_0000 | HERO, &all), found(by_display, 100));
+        // The last path needs no terminator.
+        assert_eq!(portrait(h, p, HERO, &all[..all.len() - 1]), found(by_display, 100));
+
+        // One source is enough: a row without a display name, and a display
+        // name without a row.
+        let guard = "ui/cd_mercenary_portrait_test_guard.dds";
+        assert_eq!(portrait(h, p, GUARD, &list(&[by_display, guard])), found(guard, 50));
+        let mira = "ui/cd_portraitimage_nhm_mira.dds";
+        assert_eq!(portrait(h, p, 77, &list(&[guard, mira])), found(mira, 100));
+        unsafe {
+            crimson_paloc_free(p);
+            crimson_characterinfo_free(h);
+        }
+    }
+
+    #[test]
+    fn portrait_ties_keep_list_order_and_unusable_paths_are_skipped() {
+        let (_, h) = load(&table());
+        let p = paloc(&[(HERO, 0x30, "Roland")]);
+        let a = "ui/cd_portraitimage_nhm_roland_a.dds";
+        let b = "ui/cd_portraitimage_nhm_roland_b.dds";
+        assert_eq!(portrait(h, p, HERO, &list(&[a, b])), (Ok(a.into()), 80));
+        assert_eq!(portrait(h, p, HERO, &list(&[b, a])), (Ok(b.into()), 80));
+
+        // Not UTF-8, not a portrait, a name of separators, another character,
+        // and an empty element between two paths.
+        let mut noise = b"ui/cd_portraitimage_nhm_roland\xFF.dds\0".to_vec();
+        noise.extend(list(&["ui/roland.dds", "ui/cd_portraitimage_nhm___.dds", "ui/cd_portraitimage_nhm_mira.dds", ""]));
+        assert_eq!(portrait(h, p, HERO, &noise), (Err(error::NOT_FOUND), 0));
+        noise.extend(list(&[a]));
+        assert_eq!(portrait(h, p, HERO, &noise), (Ok(a.into()), 80));
+
+        assert_eq!(portrait(h, p, HERO, &[]), (Err(error::NOT_FOUND), 0));
+        assert_eq!(portrait(h, p, 2, &list(&[a])), (Err(error::NOT_FOUND), 0), "a character without any name");
+
+        // The score out-param is optional; a missing list is an empty one.
+        let l = list(&[a]);
+        let get = |lp: *const u8, len, buf, n, r| unsafe {
+            crimson_characterinfo_resolve_portrait(h, p, HERO, lp, len, buf, n, r, ptr::null_mut())
+        };
+        assert_eq!(text(|buf, n, r| get(l.as_ptr(), l.len(), buf, n, r)).as_deref(), Ok(a));
+        assert_eq!(text(|buf, n, r| get(ptr::null(), 0, buf, n, r)), Err(error::NOT_FOUND));
+        unsafe {
+            crimson_paloc_free(p);
+            crimson_characterinfo_free(h);
+        }
+    }
+
+    #[test]
+    fn a_dlc_merge_adds_new_rows_and_tells_their_source() {
+        let (_, h) = load(&table());
+        let dlc = |rows: &[(u32, &'static str)]| {
+            let rows: Vec<_> =
+                rows.iter().map(|&(k, n)| row(u64::from(k), n, rest(FACTION_2_06, 500, true))).collect();
+            table_206(&rows, 2, 4)
+        };
+        let merge = |(b, hd): &(Vec<u8>, Vec<u8>)| {
+            num(|o| unsafe {
+                crimson_characterinfo_merge_dlc_from_bytes(h, b.as_ptr(), b.len(), hd.as_ptr(), hd.len(), o)
+            })
+        };
+        let source = |i| num(|o| unsafe { crimson_characterinfo_entry_source(h, i, o) });
+
+        // A merge that fails adds nothing and takes no DLC number.
+        let (b, _) = dlc(&[(20, "Dlc_Witch")]);
+        assert_eq!(merge(&(b, vec![1, 2, 3])), (error::BODY_PARSE, 0));
+
+        assert_eq!(merge(&dlc(&[(HERO, "Dlc_Hero"), (20, "Dlc_Witch")])), (error::OK, 1));
+        assert_eq!(merge(&dlc(&[(20, "Dlc2_Witch"), (30, "Dlc2_Ghost")])), (error::OK, 1));
+        assert_eq!(name_of(h, HERO).as_deref(), Ok("Test_Hero"));
+        assert_eq!(entry_of(h, 4), (20, Ok("Dlc_Witch".into())));
+        assert_eq!(entry_of(h, 5), (30, Ok("Dlc2_Ghost".into())));
+        assert_eq!([source(0), source(4), source(5)], [(error::OK, 0), (error::OK, 1), (error::OK, 2)]);
+        assert_eq!(source(6), (error::OUT_OF_RANGE, 0));
+        // The merged rows' fields count too: two base members, two merged.
+        assert_eq!(num(|o| unsafe { crimson_characterinfo_faction_member_count(h, 500, o) }), (error::OK, 4));
+        unsafe { crimson_characterinfo_free(h) };
+    }
+
+    #[test]
+    fn loaders_need_the_header_that_belongs_to_the_body() {
+        let (body, header) = table();
+        let null = ptr::null_mut();
+        // A 2.06 body holds no names: without its header there is nothing to
+        // read, and an unrelated header is refused.
+        let mut h = ptr::dangling_mut();
+        let rc = unsafe { crimson_characterinfo_load_from_bytes(body.as_ptr(), body.len(), &mut h) };
+        assert_eq!((rc, h), (error::BODY_PARSE, null));
+        assert_eq!(load(&(body.clone(), vec![1, 2, 3])), (error::BODY_PARSE, null));
+
+        // A body from before 2.06 names its own rows.
+        let (old, _) = table_legacy(&[row(4, "Old_Hero", rest(FACTION_PRE_2_06, 500, true))], 2, 4);
+        let rc = unsafe { crimson_characterinfo_load_from_bytes(old.as_ptr(), old.len(), &mut h) };
+        assert_eq!(rc, error::OK);
+        assert_eq!(name_of(h, 4).as_deref(), Ok("Old_Hero"));
+        assert_eq!(num(|o| unsafe { crimson_characterinfo_lookup_faction_key(h, 4, o) }), (error::OK, 500));
+        unsafe { crimson_characterinfo_free(h) };
+
+        // From disk, the header is found next to the body.
+        let dir = tempfile::tempdir().unwrap();
+        let body_path = dir.path().join("t.staticinfobody");
+        std::fs::write(&body_path, &body).unwrap();
+        let load_file = |p: &std::ffi::CStr| {
+            let mut h = ptr::dangling_mut();
+            let rc = unsafe { crimson_characterinfo_load_from_file(p.as_ptr(), &mut h) };
+            (rc, h)
+        };
+        assert_eq!(load_file(&c_path(&body_path)), (error::BODY_PARSE, null));
+        std::fs::write(dir.path().join("t.staticinfoheader"), &header).unwrap();
+        let (rc, h) = load_file(&c_path(&body_path));
+        assert_eq!(rc, error::OK);
+        assert_eq!(name_of(h, HASHED).as_deref(), Ok("Test_Noble_1"));
+        unsafe { crimson_characterinfo_free(h) };
+        assert_eq!(load_file(&bad_path()), (error::INVALID_PATH, null));
+
+        // A header that exists but cannot be read is an error, not "no header".
+        let alone = dir.path().join("u.staticinfobody");
+        std::fs::write(&alone, &old).unwrap();
+        std::fs::create_dir(dir.path().join("u.staticinfoheader")).unwrap();
+        assert_eq!(load_file(&c_path(&alone)), (error::IO, null));
+    }
+
+    #[test]
+    fn empty_input_is_an_empty_table() {
+        let mut h = ptr::null_mut();
+        let rc = unsafe {
+            crimson_characterinfo_load_from_bytes_with_header(ptr::null(), 0, ptr::null(), 0, &mut h)
+        };
+        assert_eq!(rc, error::OK);
+        assert_eq!(num(|o| unsafe { crimson_characterinfo_entry_count(h, o) }), (error::OK, 0));
+        unsafe { crimson_characterinfo_free(h) };
+    }
+
+    #[test]
+    fn every_entry_point_refuses_null_pointers() {
+        let (_, live) = load(&table());
+        let live = live.cast_const();
+        let p = paloc(&[(HERO, 0x30, "Hero")]);
+        let pc = p.cast_const();
+        let (mut w, mut m, mut need) = (0u32, 0u8, 0usize);
+        let mut out = ptr::null_mut();
+        let nb = ptr::null_mut::<u8>();
+        let byte = [0u8; 1];
+        unsafe {
+            for (h, w, m) in [(ptr::null(), &raw mut w, &raw mut m), (live, ptr::null_mut(), nb)] {
+                assert_eq!(crimson_characterinfo_entry_count(h, w), error::NULL_ARG);
+                assert_eq!(crimson_characterinfo_lookup_faction_key(h, HERO, w), error::NULL_ARG);
+                assert_eq!(crimson_characterinfo_faction_member_count(h, 0, w), error::NULL_ARG);
+                assert_eq!(crimson_characterinfo_lookup_marriageable(h, HERO, m), error::NULL_ARG);
+                assert_eq!(crimson_characterinfo_get_entry(h, 0, w, nb, 0, &mut need), error::NULL_ARG);
+            }
+            // The buffer getters: no `required`, a length without a buffer.
+            for (len, r) in [(0, ptr::null_mut()), (8, &raw mut need)] {
+                assert_eq!(crimson_characterinfo_lookup_string_key(live, HERO, nb, len, r), error::NULL_ARG);
+                assert_eq!(crimson_characterinfo_get_entry(live, 0, &mut w, nb, len, r), error::NULL_ARG);
+                assert_eq!(crimson_characterinfo_lookup_display_name(live, pc, HERO, 0x30, nb, len, r), error::NULL_ARG);
+                assert_eq!(
+                    crimson_characterinfo_resolve_portrait(live, pc, HERO, ptr::null(), 0, nb, len, r, ptr::null_mut()),
+                    error::NULL_ARG
+                );
+            }
+            // Both handles, and a portrait list that has a length.
+            for (h, p, n) in [(ptr::null(), pc, 0), (live, ptr::null(), 0), (live, pc, 5)] {
+                assert_eq!(
+                    crimson_characterinfo_resolve_portrait(h, p, HERO, ptr::null(), n, nb, 0, &mut need, ptr::null_mut()),
+                    error::NULL_ARG
+                );
+            }
+            assert_eq!(
+                crimson_characterinfo_lookup_display_name(live, ptr::null(), HERO, 0x30, nb, 0, &mut need),
+                error::NULL_ARG
+            );
+            let path = c_path(std::path::Path::new("x"));
+            assert_eq!(crimson_characterinfo_load_from_file(ptr::null(), &mut out), error::NULL_ARG);
+            assert_eq!(crimson_characterinfo_load_from_file(path.as_ptr(), ptr::null_mut()), error::NULL_ARG);
+            let with_header = crimson_characterinfo_load_from_bytes_with_header;
+            assert_eq!(with_header(byte.as_ptr(), 1, byte.as_ptr(), 1, ptr::null_mut()), error::NULL_ARG);
+            assert_eq!(with_header(ptr::null(), 1, byte.as_ptr(), 1, &mut out), error::NULL_ARG);
+            assert_eq!(with_header(byte.as_ptr(), 1, ptr::null(), 1, &mut out), error::NULL_ARG);
+            crimson_characterinfo_free(live.cast_mut());
+            crimson_characterinfo_free(ptr::null_mut());
+            crimson_paloc_free(p);
+        }
+    }
+}

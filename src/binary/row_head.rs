@@ -65,4 +65,14 @@ mod tests {
         no_key.extend_from_slice(b"a");
         assert_eq!(read_row_head(&no_key, 4), None);
     }
+
+    /// A name holds word characters, spaces and UTF-8 high bytes; a scanner
+    /// must stop at control bytes and punctuation.
+    #[test]
+    fn row_name_bytes_are_word_characters_and_high_bytes() {
+        assert!("Tier_9 Ⅲ".bytes().all(is_row_name_byte));
+        for b in [0u8, b'\n', b'-', b'.', b'/', b'[', b'`', b'{', 0x7F] {
+            assert!(!is_row_name_byte(b), "{b:#04x}");
+        }
+    }
 }

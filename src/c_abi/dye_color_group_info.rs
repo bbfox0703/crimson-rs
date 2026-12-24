@@ -913,3 +913,242 @@ mod tests {
         assert!(h.is_null());
     }
 }
+
+#[cfg(test)]
+mod synthetic_tests {
+    //! The bridge over a hand-built table: no install needed.
+
+    use super::super::part_prefab_dye_slot_info::synthetic_tests::{bad_path, c_path, text};
+    use super::*;
+    use crate::c_abi::paloc::{crimson_paloc_free, crimson_paloc_load_from_bytes};
+    use crate::dye_color_group_info::test_rows::{color, rest};
+    use crate::test_synthetic::{lp, row, table_206, table_legacy};
+    use std::ffi::CString;
+    use std::ptr;
+
+    const HILL: u32 = 0xc000_0001;
+    const LAKE: u32 = 5;
+    const OLD: u32 = 6;
+
+    /// `HILL`: a gated color, a free one, and the first color again with
+    /// another gate. `LAKE`: a trailer without a PALOC key. `OLD`: colors in
+    /// the records before 2.06, each with a `ConditionInfoKey`. `LAKE` repeats
+    /// on a later row.
+    fn table() -> (Vec<u8>, Vec<u8>) {
+        let hill = [
+            color([10, 20, 30, 255], Some(1_001_287)),
+            color([40, 50, 60, 128], None),
+            color([10, 20, 30, 255], Some(9)),
+        ];
+        let lake = [color([1, 2, 3, 255], None)];
+        let old = [vec![3, 2, 1, 255, 0xef, 0x63, 0x0f, 0], vec![6, 5, 4, 255, 0xf5, 0x63, 0x0f, 0]];
+        table_206(
+            &[
+                row(HILL as u64, "Hill_Color_Group_I", rest(HILL, &hill, "777")),
+                row(LAKE as u64, "Lake_Color_Group_I", rest(LAKE, &lake, "")),
+                row(OLD as u64, "Old_Color_Group_I", rest(OLD, &old, "888")),
+                row(LAKE as u64, "Lake_Repeat", rest(LAKE, &hill, "777")),
+            ],
+            2,
+            4,
+        )
+    }
+
+    fn load((body, header): &(Vec<u8>, Vec<u8>)) -> (i32, *mut CrimsonDyeColorGroupInfoHandle) {
+        let mut h = ptr::dangling_mut();
+        let rc = unsafe {
+            crimson_dye_color_group_info_load_from_bytes(
+                body.as_ptr(), body.len(), header.as_ptr(), header.len(), &mut h,
+            )
+        };
+        (rc, h)
+    }
+
+    fn num(get: impl Fn(*mut u32) -> i32) -> (i32, u32) {
+        let mut v = u32::MAX;
+        let rc = get(&mut v);
+        (rc, v)
+    }
+
+    #[test]
+    fn names_enumerate_in_table_order_and_a_repeated_key_keeps_its_first_row() {
+        let (rc, h) = load(&table());
+        assert_eq!(rc, error::OK);
+        unsafe {
+            assert_eq!(num(|o| crimson_dye_color_group_info_entry_count(h, o)), (error::OK, 3));
+            let entry = |i| {
+                let key = std::cell::Cell::new(u32::MAX);
+                let name = text(|b, n, r| crimson_dye_color_group_info_get_entry(h, i, key.as_ptr(), b, n, r));
+                (key.get(), name)
+            };
+            assert_eq!(entry(0), (HILL, Ok("Hill_Color_Group_I".into())));
+            assert_eq!(entry(1), (LAKE, Ok("Lake_Color_Group_I".into())));
+            assert_eq!(entry(2), (OLD, Ok("Old_Color_Group_I".into())));
+            assert_eq!(entry(3), (0, Err(error::OUT_OF_RANGE)));
+            let name = |k| text(|b, n, r| crimson_dye_color_group_info_lookup_name(h, k, b, n, r));
+            assert_eq!(name(LAKE).as_deref(), Ok("Lake_Color_Group_I"));
+            assert_eq!(name(99), Err(error::NOT_FOUND));
+            assert_eq!(num(|o| crimson_dye_color_group_info_palette_size(h, LAKE, o)), (error::OK, 1));
+            crimson_dye_color_group_info_free(h);
+        }
+    }
+
+    #[test]
+    fn a_row_with_an_unreadable_palette_keeps_its_name() {
+        let good = rest(LAKE, &[color([1, 2, 3, 255], None)], "777");
+        let cut = good[..8].to_vec();
+        let (rc, h) = load(&table_206(&[row(9, "Cut_Group", cut), row(LAKE as u64, "Lake", good)], 2, 4));
+        assert_eq!(rc, error::OK);
+        unsafe {
+            assert_eq!(num(|o| crimson_dye_color_group_info_entry_count(h, o)), (error::OK, 2));
+            let key = std::cell::Cell::new(0);
+            let name = text(|b, n, r| crimson_dye_color_group_info_get_entry(h, 0, key.as_ptr(), b, n, r));
+            assert_eq!((key.get(), name.as_deref()), (9, Ok("Cut_Group")));
+            assert_eq!(num(|o| crimson_dye_color_group_info_palette_size(h, 9, o)), (error::OK, 0));
+            crimson_dye_color_group_info_free(h);
+        }
+    }
+
+    #[test]
+    fn palette_reads_as_rgba_and_reverse_looks_up_the_first_match() {
+        let (_, h) = load(&table());
+        unsafe {
+            let size = |k| num(|o| crimson_dye_color_group_info_palette_size(h, k, o));
+            assert_eq!([size(HILL), size(99)], [(error::OK, 3), (error::NOT_FOUND, 0)]);
+            let at = |k, i| {
+                let mut c = [0xAAu8; 4];
+                let p = c.as_mut_ptr();
+                let rc = crimson_dye_color_group_info_palette_at(h, k, i, p, p.add(1), p.add(2), p.add(3));
+                (rc, c)
+            };
+            assert_eq!(at(HILL, 0), (error::OK, [10, 20, 30, 255]));
+            assert_eq!(at(HILL, 1), (error::OK, [40, 50, 60, 128]));
+            assert_eq!(at(OLD, 1), (error::OK, [4, 5, 6, 255]));
+            assert_eq!(at(HILL, 3).0, error::OUT_OF_RANGE);
+            assert_eq!(at(99, 0).0, error::NOT_FOUND);
+
+            let find = |k, [r, g, b]: [u8; 3]| {
+                num(|o| crimson_dye_color_group_info_position_for_rgb(h, k, r, g, b, o))
+            };
+            assert_eq!(find(HILL, [10, 20, 30]), (error::OK, 0));
+            assert_eq!(find(HILL, [40, 50, 60]), (error::OK, 1));
+            // The stored byte order is not a match, nor is one channel off.
+            assert_eq!(find(HILL, [30, 20, 10]), (error::NOT_FOUND, 0));
+            assert_eq!(find(HILL, [40, 50, 61]), (error::NOT_FOUND, 0));
+            assert_eq!(find(99, [10, 20, 30]), (error::NOT_FOUND, 0));
+            crimson_dye_color_group_info_free(h);
+        }
+    }
+
+    #[test]
+    fn a_color_reports_the_knowledge_that_unlocks_it() {
+        let (_, h) = load(&table());
+        let at = |k, i| num(|o| unsafe { crimson_dye_color_group_info_palette_knowledge_at(h, k, i, o) });
+        assert_eq!([at(HILL, 0), at(HILL, 2)], [(error::OK, 1_001_287), (error::OK, 9)]);
+        assert_eq!(at(HILL, 1), (error::NOT_FOUND, 0), "a color without a condition");
+        assert_eq!(at(HILL, 3), (error::OUT_OF_RANGE, 0));
+        assert_eq!(at(99, 0), (error::NOT_FOUND, 0));
+        assert_eq!(at(OLD, 0), (error::UNSUPPORTED_VERSION, 0), "a ConditionInfoKey is not a KnowledgeKey");
+        unsafe { crimson_dye_color_group_info_free(h) };
+    }
+
+    #[test]
+    fn display_name_comes_from_the_trailer_key_in_the_paloc() {
+        // One PALOC entry: u64 id, key, value; then the entry count.
+        let paloc = [&[0u8; 8][..], &lp("777"), &lp("Hill Dye"), &1u32.to_le_bytes()].concat();
+        let mut p = ptr::null_mut();
+        assert_eq!(unsafe { crimson_paloc_load_from_bytes(paloc.as_ptr(), paloc.len(), &mut p) }, error::OK);
+        let (_, h) = load(&table());
+        unsafe {
+            let name = |k| text(|b, n, r| crimson_dye_color_group_info_lookup_display_name(h, p, k, b, n, r));
+            assert_eq!(name(HILL).as_deref(), Ok("Hill Dye"));
+            assert_eq!(name(LAKE), Err(error::NOT_FOUND), "no key in the trailer");
+            assert_eq!(name(OLD), Err(error::NOT_FOUND), "a key the PALOC lacks");
+            assert_eq!(name(99), Err(error::NOT_FOUND));
+
+            let mut need = 0usize;
+            let nb = ptr::null_mut();
+            for (h, p, len, r) in [
+                (ptr::null(), p.cast_const(), 0, &raw mut need),
+                (h.cast_const(), ptr::null(), 0, &raw mut need),
+                (h.cast_const(), p.cast_const(), 0, ptr::null_mut()),
+                (h.cast_const(), p.cast_const(), 4, &raw mut need),
+            ] {
+                let rc = crimson_dye_color_group_info_lookup_display_name(h, p, HILL, nb, len, r);
+                assert_eq!(rc, error::NULL_ARG);
+            }
+            crimson_dye_color_group_info_free(h);
+            crimson_paloc_free(p);
+        }
+    }
+
+    #[test]
+    fn load_reads_the_pair_and_tells_failures_apart() {
+        let null = ptr::null_mut();
+        // The layout before 2.06 has a header without names.
+        assert_eq!(load(&table_legacy(&[row(5, "Lake", rest(5, &[], "1"))], 2, 4)), (error::BODY_PARSE, null));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (body, header) = table();
+        let (bp, hp, junk) = (dir.path().join("t.body"), dir.path().join("t.header"), dir.path().join("junk"));
+        std::fs::write(&bp, body).unwrap();
+        std::fs::write(&hp, header).unwrap();
+        std::fs::write(&junk, [0xFFu8; 9]).unwrap();
+        let load = |b: &CString, hd: &CString| {
+            let mut h = ptr::dangling_mut();
+            let rc = unsafe { crimson_dye_color_group_info_load_from_file(b.as_ptr(), hd.as_ptr(), &mut h) };
+            (rc, h)
+        };
+        let (b, hd) = (c_path(&bp), c_path(&hp));
+        let (rc, h) = load(&b, &hd);
+        assert_eq!(rc, error::OK);
+        assert_eq!(num(|o| unsafe { crimson_dye_color_group_info_entry_count(h, o) }), (error::OK, 3));
+        unsafe { crimson_dye_color_group_info_free(h) };
+        assert_eq!(load(&bad_path(), &hd), (error::INVALID_PATH, null));
+        assert_eq!(load(&b, &bad_path()), (error::INVALID_PATH, null));
+        assert_eq!(load(&b, &c_path(&dir.path().join("none"))), (error::IO, null));
+        assert_eq!(load(&b, &c_path(&junk)), (error::BODY_PARSE, null));
+    }
+
+    #[test]
+    fn every_entry_point_refuses_null_pointers() {
+        let (_, live) = load(&table());
+        let live = live.cast_const();
+        let (mut w, mut c, mut need) = (0u32, 0u8, 0usize);
+        let p = CString::new("x").unwrap();
+        let mut out = ptr::null_mut();
+        let nb = ptr::null_mut::<u8>();
+        unsafe {
+            for (h, w) in [(ptr::null(), &raw mut w), (live, ptr::null_mut())] {
+                assert_eq!(crimson_dye_color_group_info_entry_count(h, w), error::NULL_ARG);
+                assert_eq!(crimson_dye_color_group_info_palette_size(h, HILL, w), error::NULL_ARG);
+                assert_eq!(crimson_dye_color_group_info_position_for_rgb(h, HILL, 1, 2, 3, w), error::NULL_ARG);
+                assert_eq!(crimson_dye_color_group_info_palette_knowledge_at(h, HILL, 0, w), error::NULL_ARG);
+                assert_eq!(crimson_dye_color_group_info_get_entry(h, 0, w, nb, 0, &mut need), error::NULL_ARG);
+            }
+            // Each channel pointer is required.
+            let c = &raw mut c;
+            for null_at in 0..4 {
+                let o = [0, 1, 2, 3].map(|i| if i == null_at { nb } else { c });
+                assert_eq!(
+                    crimson_dye_color_group_info_palette_at(live, HILL, 0, o[0], o[1], o[2], o[3]),
+                    error::NULL_ARG
+                );
+            }
+            assert_eq!(crimson_dye_color_group_info_palette_at(ptr::null(), HILL, 0, c, c, c, c), error::NULL_ARG);
+            for (len, r) in [(0, ptr::null_mut()), (8, &raw mut need)] {
+                assert_eq!(crimson_dye_color_group_info_lookup_name(live, HILL, nb, len, r), error::NULL_ARG);
+                assert_eq!(crimson_dye_color_group_info_get_entry(live, 0, &mut w, nb, len, r), error::NULL_ARG);
+            }
+            for (b, hd, o) in [
+                (ptr::null(), p.as_ptr(), &raw mut out),
+                (p.as_ptr(), ptr::null(), &raw mut out),
+                (p.as_ptr(), p.as_ptr(), ptr::null_mut()),
+            ] {
+                assert_eq!(crimson_dye_color_group_info_load_from_file(b, hd, o), error::NULL_ARG);
+            }
+            crimson_dye_color_group_info_free(live.cast_mut());
+            crimson_dye_color_group_info_free(ptr::null_mut());
+        }
+    }
+}

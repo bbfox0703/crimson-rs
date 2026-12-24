@@ -1717,4 +1717,292 @@ mod tests {
         );
         unsafe { crimson_paz_close(ptr::null_mut()) };
     }
+
+    // ── Synthetic pack groups ─────────────────────────────────────────
+
+    use crate::binary::pamt::{Compression, CryptoType};
+    use crate::binary::paz::PackGroupBuilder;
+
+    const NOT_UTF8: &CStr = c"\xFF";
+
+    /// Incompressible-looking bytes of a given length.
+    fn payload(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(31) ^ seed).collect()
+    }
+
+    /// An encrypted, compressed pack group in a temp directory, and the path to
+    /// its `0.pamt`.
+    fn synthetic_group(files: &[(&str, &str, &[u8])]) -> (tempfile::TempDir, CString) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = PackGroupBuilder::new(dir.path(), Compression::Lz4, CryptoType::ChaCha20, [2, 14, 97], 1 << 20);
+        for (d, name, data) in files {
+            b.add_file(d, name, data).unwrap();
+        }
+        b.finish().unwrap();
+        let pamt = CString::new(dir.path().join("0.pamt").to_str().unwrap()).unwrap();
+        (dir, pamt)
+    }
+
+    fn open(pamt: &CStr) -> *mut CrimsonPazHandle {
+        let mut h = ptr::null_mut();
+        assert_eq!(unsafe { crimson_paz_open(pamt.as_ptr(), &mut h) }, error::OK);
+        assert!(!h.is_null());
+        h
+    }
+
+    /// Two-call listing through a handle, or its error.
+    fn list_via_handle(h: *const CrimsonPazHandle, dir: &CStr) -> Result<Vec<CrimsonPazFileEntry>, i32> {
+        let mut n = 0usize;
+        let rc = unsafe { crimson_paz_handle_list_dir(h, dir.as_ptr(), ptr::null_mut(), 0, &mut n) };
+        if rc != error::BUFFER_TOO_SMALL {
+            return Err(rc);
+        }
+        let mut v = vec![
+            CrimsonPazFileEntry { name: [0xAA; 256], compressed_size: 0, uncompressed_size: 0, is_partial: 9, name_truncated: 9 };
+            n
+        ];
+        assert_eq!(unsafe { crimson_paz_handle_list_dir(h, dir.as_ptr(), v.as_mut_ptr(), n, &mut n) }, error::OK);
+        Ok(v)
+    }
+
+    /// Every file comes back whole through the one-shot call and through a
+    /// handle; what the group lacks is `NOT_FOUND` with a size of 0.
+    #[test]
+    fn synthetic_group_extracts_both_ways() {
+        let (a, b, c) = (payload(5000, 1), payload(17, 2), vec![9u8; 3000]);
+        let (_dir, pamt) =
+            synthetic_group(&[("ui/icon", "a.dds", &a), ("ui/icon", "b.xml", &b), ("ui", "c.bin", &c)]);
+        let h = open(&pamt);
+        for (d, name, data) in [(c"ui/icon", c"a.dds", &a), (c"ui/icon", c"b.xml", &b), (c"ui", c"c.bin", &c)] {
+            assert_eq!(extract_via_abi(&pamt, d, name).as_ref(), Ok(data), "{name:?}");
+            assert_eq!(extract_via_handle(h, d, name).as_ref(), Ok(data), "{name:?}");
+        }
+        for (d, name) in [(c"ui", c"a.dds"), (c"ui/icons", c"a.dds"), (c"", c"a.dds")] {
+            assert_eq!(extract_via_abi(&pamt, d, name), Err(error::NOT_FOUND));
+            let mut needed = 7usize;
+            let rc = unsafe { crimson_paz_handle_extract_file(h, d.as_ptr(), name.as_ptr(), ptr::null_mut(), 0, &mut needed) };
+            assert_eq!((rc, needed), (error::NOT_FOUND, 0));
+        }
+        unsafe { crimson_paz_close(h) };
+    }
+
+    /// A buffer one byte short is left alone and the size reported; a larger
+    /// one is filled up to the file's size.
+    #[test]
+    fn synthetic_extract_respects_the_buffer_length() {
+        let data = payload(100, 5);
+        let (_dir, pamt) = synthetic_group(&[("d", "f.bin", &data)]);
+        let h = open(&pamt);
+        let one_shot = |buf: &mut [u8], needed: &mut usize| unsafe {
+            crimson_paz_extract_file(pamt.as_ptr(), c"d".as_ptr(), c"f.bin".as_ptr(), buf.as_mut_ptr(), buf.len(), needed)
+        };
+        let handle = |buf: &mut [u8], needed: &mut usize| unsafe {
+            crimson_paz_handle_extract_file(h, c"d".as_ptr(), c"f.bin".as_ptr(), buf.as_mut_ptr(), buf.len(), needed)
+        };
+        for extract in [&one_shot as &dyn Fn(&mut [u8], &mut usize) -> i32, &handle] {
+            let mut needed = 0usize;
+            let mut short = [0xEE; 99];
+            assert_eq!(extract(&mut short, &mut needed), error::BUFFER_TOO_SMALL);
+            assert_eq!((needed, short), (100, [0xEE; 99]));
+            let mut long = [0xEE; 103];
+            assert_eq!(extract(&mut long, &mut needed), error::OK);
+            assert_eq!(needed, 100);
+            assert_eq!((&long[..100], &long[100..]), (&data[..], &[0xEE; 3][..]));
+        }
+        unsafe { crimson_paz_close(h) };
+    }
+
+    /// The bytes of a size query stay on the handle for the call that fills the
+    /// buffer: it works with the chunk gone, also after another file was
+    /// extracted in between, and it uses them up.
+    #[test]
+    fn handle_keeps_the_bytes_of_a_size_query() {
+        let (a, b) = (payload(300, 1), payload(200, 2));
+        let (dir, pamt) = synthetic_group(&[("d", "a.bin", &a), ("d", "b.bin", &b)]);
+        let h = open(&pamt);
+        let extract = |name: &CStr, buf: &mut [u8]| {
+            let mut needed = 0usize;
+            let out = if buf.is_empty() { ptr::null_mut() } else { buf.as_mut_ptr() };
+            let rc = unsafe {
+                crimson_paz_handle_extract_file(h, c"d".as_ptr(), name.as_ptr(), out, buf.len(), &mut needed)
+            };
+            (rc, needed)
+        };
+        let mut buf = [0u8; 300];
+        assert_eq!(extract(c"a.bin", &mut []), (error::BUFFER_TOO_SMALL, 300));
+        assert_eq!(extract(c"b.bin", &mut buf), (error::OK, 200));
+        assert_eq!(buf[..200], b);
+
+        std::fs::remove_file(dir.path().join("0.paz")).unwrap();
+        assert_eq!(extract(c"b.bin", &mut buf), (error::BODY_PARSE, 0), "nothing kept for b.bin");
+        assert_eq!(extract(c"a.bin", &mut buf), (error::OK, 300));
+        assert_eq!(buf, a[..]);
+        assert_eq!(extract(c"a.bin", &mut buf), (error::BODY_PARSE, 0), "the kept bytes are used up");
+        unsafe { crimson_paz_close(h) };
+        assert_eq!(extract_via_abi(&pamt, c"d", c"a.bin"), Err(error::BODY_PARSE));
+    }
+
+    /// Both listings report the manifest's names and sizes, in its order, and
+    /// write nothing into an array that is too short.
+    #[test]
+    fn synthetic_listing_reports_names_and_sizes() {
+        let (_dir, pamt) = synthetic_group(&[
+            ("d", "zeros.bin", &[0; 5000]),
+            ("d", "tiny", b"xyz"),
+            ("other", "elsewhere.bin", b"1"),
+        ]);
+        let h = open(&pamt);
+        let entries = list_via_handle(h, c"d").unwrap();
+        assert_eq!(entries.iter().map(entry_name).collect::<Vec<_>>(), ["zeros.bin", "tiny"]);
+        assert!(entries[0].name[9..].iter().all(|&b| b == 0), "zero-padded");
+        assert_eq!(entries.iter().map(|e| e.uncompressed_size).collect::<Vec<_>>(), [5000, 3]);
+        assert!(entries[0].compressed_size < 200, "LZ4 packs the zeros");
+        // An LZ4 block of 3 literals: one token byte and the literals.
+        assert_eq!(entries[1].compressed_size, 4);
+        assert!(entries.iter().all(|e| e.is_partial == 0 && e.name_truncated == 0));
+
+        let one_shot = list_dir_via_abi(&pamt, c"d").unwrap();
+        let fields = |v: &[CrimsonPazFileEntry]| -> Vec<_> {
+            v.iter().map(|e| (e.name, e.compressed_size, e.uncompressed_size, e.is_partial, e.name_truncated)).collect()
+        };
+        assert_eq!(fields(&one_shot), fields(&entries));
+
+        let mut short = [CrimsonPazFileEntry { compressed_size: 0xEEEE, ..entries[1] }];
+        let mut n = 0usize;
+        let rc = unsafe { crimson_paz_handle_list_dir(h, c"d".as_ptr(), short.as_mut_ptr(), 1, &mut n) };
+        assert_eq!((rc, n, short[0].compressed_size), (error::BUFFER_TOO_SMALL, 2, 0xEEEE));
+        assert_eq!(list_via_handle(h, c"missing").err(), Some(error::NOT_FOUND));
+        assert_eq!(list_dir_via_abi(&pamt, c"missing").err(), Some(error::NOT_FOUND));
+        unsafe { crimson_paz_close(h) };
+    }
+
+    /// A directory without files lists as `OK` with a count of 0. A partial
+    /// entry (compression 1) is marked, a zlib one (compression 3) is not.
+    #[test]
+    fn synthetic_listing_of_an_empty_directory_and_a_partial_entry() {
+        let (dir, pamt) = synthetic_group(&[("a", "one.bin", b"1234"), ("b", "two.bin", b"5678"), ("b", "zlib.bin", b"9")]);
+        let path = dir.path().join("0.pamt");
+        let mut manifest = PackMeta::parse(&std::fs::read(&path).unwrap(), None).unwrap();
+        manifest.raw_directories[0].file_count = 0;
+        manifest.raw_files[1].flags = 0x01;
+        manifest.raw_files[2].flags = 0x03;
+        std::fs::write(&path, manifest.to_bytes_with_checksum().unwrap()).unwrap();
+
+        let h = open(&pamt);
+        let mut n = 9usize;
+        let rc = unsafe { crimson_paz_handle_list_dir(h, c"a".as_ptr(), ptr::null_mut(), 0, &mut n) };
+        assert_eq!((rc, n), (error::OK, 0));
+        assert_eq!(list_via_handle(h, c"b").unwrap().iter().map(|e| e.is_partial).collect::<Vec<_>>(), [1, 0]);
+        unsafe { crimson_paz_close(h) };
+    }
+
+    /// Of two directories with one path the first is used, through a handle as
+    /// through the one-shot call.
+    #[test]
+    fn synthetic_repeated_directory_resolves_to_the_first() {
+        let (dir, pamt) = synthetic_group(&[("a", "one.bin", b"1234"), ("b", "two.bin", b"5678")]);
+        let path = dir.path().join("0.pamt");
+        let mut manifest = PackMeta::parse(&std::fs::read(&path).unwrap(), None).unwrap();
+        manifest.raw_directories[1].name_checksum = manifest.raw_directories[0].name_checksum;
+        manifest.raw_directories[1].name_offset = manifest.raw_directories[0].name_offset;
+        std::fs::write(&path, manifest.to_bytes_with_checksum().unwrap()).unwrap();
+
+        let h = open(&pamt);
+        for (name, expected) in [(c"one.bin", Ok(b"1234".to_vec())), (c"two.bin", Err(error::NOT_FOUND))] {
+            assert_eq!(extract_via_abi(&pamt, c"a", name), expected);
+            assert_eq!(extract_via_handle(h, c"a", name), expected);
+        }
+        unsafe { crimson_paz_close(h) };
+    }
+
+    /// The portrait list is `<directory>/<file>` strings, each closed by a NUL,
+    /// from every directory; a file in the root has no leading slash.
+    #[test]
+    fn synthetic_portraits_are_listed_from_every_directory() {
+        let (_dir, pamt) = synthetic_group(&[
+            ("", "cd_portraitimage_nhm_guard.dds", b"1"),
+            ("ui/a", "cd_portraitimage_chracter_hero.dds", b"1"),
+            ("ui/a", "cd_portraitimage_animal_cat.dds", b"1"),
+            ("ui/b", "CD_Mercenary_Portrait_Smith.DDS", b"1"),
+        ]);
+        let expected = "cd_portraitimage_nhm_guard.dds\0ui/a/cd_portraitimage_chracter_hero.dds\0ui/b/CD_Mercenary_Portrait_Smith.DDS\0";
+        let list = |buf: &mut [u8]| {
+            let (mut needed, mut count) = (0usize, 0u32);
+            let rc = unsafe {
+                crimson_paz_list_npc_portraits(pamt.as_ptr(), buf.as_mut_ptr(), buf.len(), &mut needed, &mut count)
+            };
+            (rc, needed, count)
+        };
+        let size = expected.len();
+        let mut short = vec![0xEE; size - 1];
+        assert_eq!(list(&mut short), (error::BUFFER_TOO_SMALL, size, 3));
+        assert!(short.iter().all(|&b| b == 0xEE));
+        for spare in [0, 1] {
+            let mut buf = vec![0xEE; size + spare];
+            assert_eq!(list(&mut buf), (error::OK, size, 3));
+            assert_eq!((&buf[..size], &buf[size..]), (expected.as_bytes(), &[0xEE][..spare]));
+        }
+    }
+
+    #[test]
+    fn synthetic_group_without_portraits_lists_as_empty() {
+        let (_dir, pamt) = synthetic_group(&[("ui", "cd_portraitimage_nhm_.dds", b"1")]);
+        assert_eq!(list_portraits_via_abi(&pamt), Ok((Vec::new(), 0)));
+    }
+
+    /// Every entry point tells a path that is not UTF-8, one that cannot be
+    /// read, and a manifest that does not parse apart.
+    #[test]
+    fn bad_paths_and_manifests_have_their_own_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let damaged = dir.path().join("0.pamt");
+        std::fs::write(&damaged, [0x55; 64]).unwrap();
+        let damaged = CString::new(damaged.to_str().unwrap()).unwrap();
+        let missing = CString::new(dir.path().join("1.pamt").to_str().unwrap()).unwrap();
+
+        for (path, code) in [(NOT_UTF8, error::INVALID_PATH), (&missing, error::IO), (&damaged, error::BODY_PARSE)] {
+            let (mut size, mut count) = (7usize, 7u32);
+            assert_eq!(extract_via_abi_code(path, c"d", c"f"), code, "extract {path:?}");
+            let rc = unsafe { crimson_paz_list_dir(path.as_ptr(), c"d".as_ptr(), ptr::null_mut(), 0, &mut size) };
+            assert_eq!((rc, size), (code, 0), "list {path:?}");
+            size = 7;
+            let rc = unsafe {
+                crimson_paz_list_npc_portraits(path.as_ptr(), ptr::null_mut(), 0, &mut size, &mut count)
+            };
+            assert_eq!((rc, size, count), (code, 0, 0), "portraits {path:?}");
+            let mut h = ptr::dangling_mut::<CrimsonPazHandle>();
+            assert_eq!(unsafe { crimson_paz_open(path.as_ptr(), &mut h) }, code, "open {path:?}");
+            assert!(h.is_null());
+        }
+        // An empty path has no parent directory to find the chunks in.
+        let mut h = ptr::null_mut();
+        assert_eq!(unsafe { crimson_paz_open(c"".as_ptr(), &mut h) }, error::INVALID_PATH);
+
+        let (_dir, pamt) = synthetic_group(&[("d", "f", b"x")]);
+        assert_eq!(extract_via_abi_code(&pamt, NOT_UTF8, c"f"), error::INVALID_PATH);
+        assert_eq!(extract_via_abi_code(&pamt, c"d", NOT_UTF8), error::INVALID_PATH);
+        assert_eq!(list_dir_via_abi(&pamt, NOT_UTF8).err(), Some(error::INVALID_PATH));
+        let h = open(&pamt);
+        assert_eq!(extract_via_handle(h, NOT_UTF8, c"f"), Err(error::INVALID_PATH));
+        assert_eq!(extract_via_handle(h, c"d", NOT_UTF8), Err(error::INVALID_PATH));
+        assert_eq!(list_via_handle(h, NOT_UTF8).err(), Some(error::INVALID_PATH));
+
+        // A length without a buffer.
+        let mut n = 0usize;
+        let rc = unsafe { crimson_paz_handle_extract_file(h, c"d".as_ptr(), c"f".as_ptr(), ptr::null_mut(), 1, &mut n) };
+        assert_eq!(rc, error::NULL_ARG);
+        let rc = unsafe { crimson_paz_handle_list_dir(h, c"d".as_ptr(), ptr::null_mut(), 1, &mut n) };
+        assert_eq!(rc, error::NULL_ARG);
+        unsafe { crimson_paz_close(h) };
+    }
+
+    /// The code of a size query; an error leaves the size at 0.
+    fn extract_via_abi_code(pamt: &CStr, dir: &CStr, name: &CStr) -> i32 {
+        let mut needed = 7usize;
+        let rc = unsafe {
+            crimson_paz_extract_file(pamt.as_ptr(), dir.as_ptr(), name.as_ptr(), ptr::null_mut(), 0, &mut needed)
+        };
+        assert_eq!(needed, 0);
+        rc
+    }
 }

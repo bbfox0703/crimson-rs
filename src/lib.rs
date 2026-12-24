@@ -18,6 +18,8 @@ mod character_info;
 #[cfg(test)]
 mod test_fixtures;
 #[cfg(test)]
+mod test_synthetic;
+#[cfg(test)]
 mod repo_doc_budget;
 #[cfg(feature = "c_abi")]
 mod craft_tool_group_info;

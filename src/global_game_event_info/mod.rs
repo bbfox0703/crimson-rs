@@ -440,4 +440,33 @@ mod tests {
         assert_eq!(with(14, b"7294572455596x"), None);
         assert_eq!(with(14, b"7294"), None, "length past the payload");
     }
+
+    /// The group key and the title key come out of the row's own payload in both
+    /// layouts.
+    #[test]
+    fn body_fields_are_read_in_both_layouts() {
+        use crate::test_synthetic::{lp, row, table_206, table_legacy};
+        let mut titled = vec![0, 0x40, 0x42];
+        titled.resize(PALOC_STRING_REF_TAG_OFFSET, 0);
+        titled.extend(PALOC_STRING_REF_TAG.to_le_bytes());
+        titled.extend([0, 0x58, 0x42, 0, 0]);
+        titled.extend(lp("72945724555969"));
+        let mut untitled = vec![0, 0x41, 0x42];
+        untitled.resize(0x40, 0);
+        let rows = [row(0x4258, "Drought_North", titled), row(0x4308, "Supply_North", untitled)];
+        for (body, header) in [table_206(&rows, 2, 2), table_legacy(&rows, 2, 2)] {
+            let got: Vec<(u32, u32, u64)> = parse_global_game_event_info_lossy(&body, &header)
+                .iter()
+                .map(|e| (e.key, e.group_key, e.paloc_key))
+                .collect();
+            assert_eq!(got, [(0x4258, 0x4240, 72_945_724_555_969), (0x4308, 0x4241, 0)]);
+        }
+    }
+
+    /// A payload that ends before the string reference has no title.
+    #[test]
+    fn extract_paloc_key_handles_short_payload() {
+        assert_eq!(extract_paloc_key(&[]), None);
+        assert_eq!(extract_paloc_key(&[0; PALOC_STRING_REF_NAME_OFFSET - 1]), None);
+    }
 }

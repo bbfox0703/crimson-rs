@@ -1395,4 +1395,442 @@ mod tests {
 
         unsafe { super::super::crimson_save_free(handle) };
     }
+
+    // ── Hand-built saves ───────────────────────────────────────────────────
+
+    use super::super::{CrimsonPathStep, crimson_save_free, crimson_save_load_from_file};
+    use crate::test_synthetic::{
+        Obj, TypeSpec, Val, body, class_index, field_index, obj, save_file, u8v, u16v, u32v, u64v,
+    };
+
+    const SCHEMA: &[TypeSpec] = &[
+        ("OtherSaveData", &[("_list", "ItemSaveData", 6, 0)]),
+        (
+            "MercenaryClanSaveData",
+            &[("_lastFocusCharacterKey", "CharacterKey", 0, 4), ("_mercenaryDataList", "MercenarySaveData", 6, 0)],
+        ),
+        (
+            "MercenarySaveData",
+            &[
+                ("_characterKey", "CharacterKey", 0, 4),
+                ("_ownedCharacterKey", "CharacterKey", 0, 4),
+                ("_mercenaryNo", "uint64_t", 0, 8),
+                ("_isMainMercenary", "bool", 0, 1),
+                ("_inventoryItemList", "ItemSaveData", 6, 0),
+                ("_equipItemList", "ItemSaveData", 6, 0),
+            ],
+        ),
+        (
+            "EquipmentSaveData",
+            &[("_useItemSaveList", "UseItemReserveSlotElementSaveData", 6, 0), ("_list", "EquipSlotElementSaveData", 6, 0)],
+        ),
+        ("EquipSlotElementSaveData", &[("_occupiedSlotNo", "uint16_t", 0, 2), ("_item", "ItemSaveData", 5, 8)]),
+        (
+            "UseItemReserveSlotElementSaveData",
+            &[
+                ("_inventoryType", "uint16_t", 0, 2),
+                ("_inventorySlotNo", "uint16_t", 0, 2),
+                ("_reserveItem", "ItemSaveData", 5, 8),
+            ],
+        ),
+        ("InventorySaveData", &[("_version", "uint32_t", 0, 4), ("_inventorylist", "InventoryElementSaveData", 6, 0)]),
+        ("InventoryElementSaveData", &[("_inventoryKey", "InventoryKey", 0, 2), ("_itemList", "ItemSaveData", 6, 0)]),
+        (
+            "ItemSaveData",
+            &[
+                ("_itemNo", "uint64_t", 0, 8),
+                ("_itemKey", "ItemKey", 0, 4),
+                ("_slotNo", "uint16_t", 0, 2),
+                ("_isLocked", "bool", 0, 1),
+                ("_isNewMark", "bool", 0, 1),
+                ("_itemDyeDataList", "ItemDyeSaveData", 6, 0),
+                ("_socketSaveDataList", "ItemDyeSaveData", 6, 0),
+            ],
+        ),
+        ("ItemDyeSaveData", &[("_dyeSlotNo", "uint8_t", 0, 1)]),
+    ];
+
+    fn fidx(class: &str, field: &str) -> u32 {
+        field_index(SCHEMA, class, field) as u32
+    }
+
+    /// An item with a key, an instance number and a slot.
+    fn item(key: u32, no: u64, slot: u16) -> Obj {
+        obj("ItemSaveData", vec![("_itemKey", u32v(key)), ("_itemNo", u64v(no)), ("_slotNo", u16v(slot))])
+    }
+
+    fn with(mut o: Obj, extra: Vec<(&'static str, Val)>) -> Obj {
+        o.fields.extend(extra);
+        o
+    }
+
+    fn list(items: Vec<Obj>) -> Val {
+        Val::List(items)
+    }
+
+    /// Load a save holding `blocks` through the file entry point.
+    fn load(blocks: &[Obj]) -> *mut CrimsonSaveHandle {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), save_file(&body(SCHEMA, blocks))).unwrap();
+        let path = std::ffi::CString::new(file.path().to_str().unwrap()).unwrap();
+        let mut h: *mut CrimsonSaveHandle = ptr::null_mut();
+        assert_eq!(unsafe { crimson_save_load_from_file(path.as_ptr(), &mut h) }, error::OK);
+        h
+    }
+
+    /// Both calls of the two-call shape; the first must report the count.
+    fn all_items(h: *const CrimsonSaveHandle) -> Vec<CrimsonItemRecord> {
+        let mut count = usize::MAX;
+        let rc = unsafe { crimson_save_list_all_items(h, ptr::null_mut(), 0, &mut count, ptr::null_mut()) };
+        assert_eq!(rc, if count == 0 { error::OK } else { error::BUFFER_TOO_SMALL });
+        let mut out = Vec::with_capacity(count);
+        let mut got = 0;
+        let rc = unsafe { crimson_save_list_all_items(h, out.as_mut_ptr(), count, &mut got, ptr::null_mut()) };
+        assert_eq!((rc, got), (error::OK, count));
+        unsafe { out.set_len(count) };
+        out
+    }
+
+    /// One mercenary per ownership case, the active character's gear and
+    /// inventory, and one empty slot in each container.
+    fn full_save() -> *mut CrimsonSaveHandle {
+        let dye = || list(vec![obj("ItemDyeSaveData", vec![("_dyeSlotNo", u8v(2))])]);
+        let empty = || obj("ItemSaveData", vec![]);
+        let merc = |fields: Vec<(&'static str, Val)>| obj("MercenarySaveData", fields);
+        load(&[
+            obj("OtherSaveData", vec![("_list", list(vec![item(9999, 1, 1)]))]),
+            obj(
+                "MercenaryClanSaveData",
+                vec![
+                    // Category byte 0x02 on top of character 4.
+                    ("_lastFocusCharacterKey", u32v(0x0200_0004)),
+                    (
+                        "_mercenaryDataList",
+                        list(vec![
+                            // An inactive playable.
+                            merc(vec![
+                                ("_characterKey", u32v(0x0100_0006)),
+                                ("_mercenaryNo", u64v(71)),
+                                ("_equipItemList", list(vec![empty(), item(300, 30, 3)])),
+                            ]),
+                            // A summoned mount a playable owns.
+                            merc(vec![
+                                ("_characterKey", u32v(1_000_799)),
+                                ("_ownedCharacterKey", u32v(0x0100_0001)),
+                                ("_mercenaryNo", u64v(72)),
+                                ("_isMainMercenary", u8v(0xFF)),
+                                ("_equipItemList", list(vec![item(400, 40, 0)])),
+                                ("_inventoryItemList", list(vec![item(401, 41, 8)])),
+                            ]),
+                            // A follower nobody playable owns.
+                            merc(vec![
+                                ("_characterKey", u32v(5000)),
+                                ("_ownedCharacterKey", u32v(5001)),
+                                ("_isMainMercenary", u8v(0)),
+                                ("_equipItemList", list(vec![item(500, 50, 1)])),
+                            ]),
+                        ]),
+                    ),
+                ],
+            ),
+            obj(
+                "EquipmentSaveData",
+                vec![
+                    (
+                        "_useItemSaveList",
+                        list(vec![obj(
+                            "UseItemReserveSlotElementSaveData",
+                            vec![
+                                ("_inventoryType", u16v(2)),
+                                ("_inventorySlotNo", u16v(17)),
+                                ("_reserveItem", Val::Child(item(200, 20, 1))),
+                            ],
+                        )]),
+                    ),
+                    (
+                        "_list",
+                        list(vec![
+                            obj("EquipSlotElementSaveData", vec![("_item", Val::Child(empty()))]),
+                            obj("EquipSlotElementSaveData", vec![("_occupiedSlotNo", u16v(5))]),
+                            obj(
+                                "EquipSlotElementSaveData",
+                                vec![
+                                    ("_occupiedSlotNo", u16v(6)),
+                                    (
+                                        "_item",
+                                        Val::Child(with(
+                                            item(100, 10, 99),
+                                            vec![("_itemDyeDataList", dye()), ("_isNewMark", u8v(0xFF))],
+                                        )),
+                                    ),
+                                ],
+                            ),
+                            // No slot number on the wrapper: the item's own.
+                            obj("EquipSlotElementSaveData", vec![("_item", Val::Child(item(101, 11, 7)))]),
+                        ]),
+                    ),
+                ],
+            ),
+            obj(
+                "InventorySaveData",
+                vec![(
+                    "_inventorylist",
+                    list(vec![
+                        obj("InventoryElementSaveData", vec![("_inventoryKey", u16v(1))]),
+                        obj(
+                            "InventoryElementSaveData",
+                            vec![
+                                ("_inventoryKey", u16v(2)),
+                                (
+                                    "_itemList",
+                                    list(vec![
+                                        with(
+                                            item(600, 60, 4),
+                                            vec![
+                                                ("_isLocked", u8v(1)),
+                                                ("_isNewMark", u8v(0)),
+                                                // Present but empty: no dye data.
+                                                ("_itemDyeDataList", list(vec![])),
+                                                ("_socketSaveDataList", dye()),
+                                            ],
+                                        ),
+                                        obj("ItemSaveData", vec![("_itemKey", u32v(601))]),
+                                    ]),
+                                ),
+                            ],
+                        ),
+                    ]),
+                )],
+            ),
+        ])
+    }
+
+    /// Every container yields its items in block order with their owner, slot
+    /// and flags; slots without an item key, and lists of other classes, yield
+    /// nothing.
+    #[test]
+    fn every_container_yields_its_items() {
+        use container_kind::*;
+        use item_record_flags as fl;
+        let h = full_save();
+        let owned = fl::IS_PLAYER_OWNED;
+        // (block, kind, element 0, element 1, item, no, slot, flags, owner, merc no)
+        let expected = [
+            (1, MERCENARY_EQUIP, 0, 1, 300, 30, 3, owned, 6, 71),
+            (1, MERCENARY_EQUIP, 1, 0, 400, 40, 0, owned | fl::OWNER_IS_MAIN_MERCENARY, 1_000_799, 72),
+            (1, MERCENARY_INVENTORY, 1, 0, 401, 41, 8, owned | fl::OWNER_IS_MAIN_MERCENARY, 1_000_799, 72),
+            (1, MERCENARY_EQUIP, 2, 0, 500, 50, 1, 0, 5000, 0),
+            (2, ACTIVE_EQUIP, 2, 0, 100, 10, 6, owned | fl::HAS_DYE_DATA | fl::NEW_MARK, 4, 0),
+            (2, ACTIVE_EQUIP, 3, 0, 101, 11, 7, owned, 4, 0),
+            (2, ACTIVE_USE_RESERVE, 0, 0, 200, 20, 17, owned, 4, 0),
+            (3, INVENTORY, 1, 0, 600, 60, 4, owned | fl::LOCKED | fl::HAS_SOCKET_DATA, 4, 0),
+            (3, INVENTORY, 1, 1, 601, 0, 0, owned, 4, 0),
+        ];
+        let records = all_items(h);
+        let found: Vec<_> = records
+            .iter()
+            .map(|r| {
+                (
+                    r.block_idx,
+                    r.container_kind,
+                    r.path_step_0_element,
+                    r.path_step_1_element,
+                    r.item_key,
+                    r.item_no,
+                    r.slot_no,
+                    r.flags,
+                    r.owner_character_key,
+                    r.owner_mercenary_no,
+                )
+            })
+            .collect();
+        assert_eq!(found, expected);
+
+        for r in &records {
+            let (step0, step1) = match r.container_kind {
+                ACTIVE_EQUIP => (("EquipmentSaveData", "_list"), ("EquipSlotElementSaveData", "_item")),
+                ACTIVE_USE_RESERVE => {
+                    (("EquipmentSaveData", "_useItemSaveList"), ("UseItemReserveSlotElementSaveData", "_reserveItem"))
+                }
+                INVENTORY => (("InventorySaveData", "_inventorylist"), ("InventoryElementSaveData", "_itemList")),
+                MERCENARY_EQUIP => {
+                    (("MercenaryClanSaveData", "_mercenaryDataList"), ("MercenarySaveData", "_equipItemList"))
+                }
+                _ => (("MercenaryClanSaveData", "_mercenaryDataList"), ("MercenarySaveData", "_inventoryItemList")),
+            };
+            assert_eq!(
+                (r.path_len, r.path_step_0_field, r.path_step_1_field),
+                (2, fidx(step0.0, step0.1), fidx(step1.0, step1.1)),
+                "item {}",
+                r.item_key
+            );
+            match r.container_kind {
+                INVENTORY => assert_eq!(r.inventory_key, 2),
+                ACTIVE_EQUIP | MERCENARY_EQUIP => assert_eq!(r.inventory_key, 0, "equipped, in no inventory"),
+                _ => {}
+            }
+        }
+        unsafe { crimson_save_free(h) };
+    }
+
+    /// A record's path is accepted by the scalar setter as it is, and lands on
+    /// that item and no other.
+    #[test]
+    fn record_paths_address_the_item_for_mutation() {
+        let h = full_save();
+        let before = all_items(h);
+        for (i, r) in before.iter().enumerate() {
+            let path = [
+                CrimsonPathStep { field_idx: r.path_step_0_field, element_idx: r.path_step_0_element },
+                CrimsonPathStep { field_idx: r.path_step_1_field, element_idx: r.path_step_1_element },
+            ];
+            let value = (7000 + i as u32).to_le_bytes();
+            let rc = unsafe {
+                super::super::crimson_save_set_scalar_field_path(
+                    h,
+                    r.block_idx,
+                    path.as_ptr(),
+                    r.path_len as usize,
+                    fidx("ItemSaveData", "_itemKey"),
+                    value.as_ptr(),
+                    value.len(),
+                )
+            };
+            assert_eq!(rc, error::OK, "item {}", r.item_key);
+        }
+        let after = all_items(h);
+        let keys: Vec<u32> = after.iter().map(|r| r.item_key).collect();
+        assert_eq!(keys, (0..before.len() as u32).map(|i| 7000 + i).collect::<Vec<_>>());
+        assert!(before.iter().zip(&after).all(|(a, b)| (a.item_no, a.slot_no) == (b.item_no, b.slot_no)));
+
+        // Every one of those edits moved the version the listing is stamped with.
+        let (mut count, mut version) = (0, 0);
+        let rc = unsafe { crimson_save_list_all_items(h, ptr::null_mut(), 0, &mut count, &mut version) };
+        assert_eq!((rc, version), (error::BUFFER_TOO_SMALL, before.len() as u64));
+        unsafe { crimson_save_free(h) };
+    }
+
+    /// A buffer one record short is refused with the real count and left
+    /// untouched; a null buffer with a capacity, or no count pointer, is a
+    /// caller error.
+    #[test]
+    fn short_buffer_and_null_pointers_are_refused() {
+        let h = full_save();
+        let real = all_items(h);
+        let mut buf = vec![real[0]; real.len() - 1];
+        buf.iter_mut().for_each(|r| r.item_key = 1);
+        let mut count = 0;
+        let rc =
+            unsafe { crimson_save_list_all_items(h, buf.as_mut_ptr(), buf.len(), &mut count, ptr::null_mut()) };
+        assert_eq!((rc, count), (error::BUFFER_TOO_SMALL, real.len()));
+        assert!(buf.iter().all(|r| r.item_key == 1));
+
+        let rc = unsafe { crimson_save_list_all_items(h, ptr::null_mut(), 1, &mut count, ptr::null_mut()) };
+        assert_eq!(rc, error::NULL_ARG);
+        let rc = unsafe { crimson_save_list_all_items(h, ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut()) };
+        assert_eq!(rc, error::NULL_ARG);
+        unsafe { crimson_save_free(h) };
+    }
+
+    /// Without the clan block the active owner is unknown (0), and items are
+    /// still listed.
+    #[test]
+    fn missing_clan_block_leaves_the_owner_unknown() {
+        let slot = obj("EquipSlotElementSaveData", vec![("_item", Val::Child(item(1, 2, 3)))]);
+        let h = load(&[obj("EquipmentSaveData", vec![("_list", list(vec![slot]))])]);
+        let records = all_items(h);
+        assert_eq!(records.len(), 1);
+        assert_eq!((records[0].owner_character_key, records[0].item_key), (0, 1));
+        assert_eq!(records[0].flags, item_record_flags::IS_PLAYER_OWNED);
+        unsafe { crimson_save_free(h) };
+    }
+
+    /// Absent lists, lists the decoder cannot read, and slots whose item has
+    /// no decodable child contribute no records; a save with no items at all
+    /// is `OK` on the sizing call.
+    #[test]
+    fn absent_and_unreadable_containers_yield_nothing() {
+        let bad = || Val::Verbatim(vec![0xFF; 30]);
+        // `0x01` prefix, then a wrapper of a class the schema does not have.
+        let orphan = || {
+            let mut w = vec![1, 1, 0, 1];
+            w.extend((SCHEMA.len() as u16).to_le_bytes());
+            w.push(0);
+            w.extend([0xFF; 8]);
+            w.extend([0; 4]);
+            Val::Verbatim(w)
+        };
+        assert_eq!(class_index(SCHEMA, "ItemDyeSaveData"), SCHEMA.len() - 1);
+        for blocks in [
+            vec![
+                obj("MercenaryClanSaveData", vec![]),
+                obj("EquipmentSaveData", vec![]),
+                obj("InventorySaveData", vec![]),
+            ],
+            vec![
+                obj("MercenaryClanSaveData", vec![("_mercenaryDataList", bad())]),
+                obj("EquipmentSaveData", vec![("_useItemSaveList", bad())]),
+                // Behind the absence marker of the list before it, a header cut
+                // short by one byte.
+                obj("EquipmentSaveData", vec![("_list", Val::Verbatim(vec![0xFF; 17]))]),
+                obj("InventorySaveData", vec![("_inventorylist", bad())]),
+            ],
+            vec![
+                obj("MercenaryClanSaveData", vec![("_mercenaryDataList", list(vec![obj("MercenarySaveData", vec![])]))]),
+                obj(
+                    "EquipmentSaveData",
+                    vec![(
+                        "_useItemSaveList",
+                        list(vec![
+                            obj("UseItemReserveSlotElementSaveData", vec![]),
+                            obj("UseItemReserveSlotElementSaveData", vec![("_reserveItem", orphan())]),
+                        ]),
+                    )],
+                ),
+                obj(
+                    "EquipmentSaveData",
+                    vec![("_list", list(vec![obj("EquipSlotElementSaveData", vec![("_item", orphan())])]))],
+                ),
+                obj(
+                    "InventorySaveData",
+                    vec![(
+                        "_inventorylist",
+                        list(vec![obj("InventoryElementSaveData", vec![("_itemList", bad())])]),
+                    )],
+                ),
+            ],
+        ] {
+            let h = load(&blocks);
+            assert_eq!(unsafe { (*h).blocks.len() }, blocks.len());
+            assert!(all_items(h).is_empty());
+            unsafe { crimson_save_free(h) };
+        }
+    }
+
+    /// Item fields that carry the expected name under another width are
+    /// ignored rather than reinterpreted; without a readable key there is no
+    /// item.
+    #[test]
+    fn fields_of_another_width_are_ignored() {
+        let list_of = |key: (&'static str, u16), key_value: Val| {
+            let item_fields = [("_itemKey", key.0, 0, key.1), ("_itemNo", "uint32_t", 0, 4), ("_slotNo", "uint32_t", 0, 4)];
+            let schema: &[TypeSpec] = &[
+                ("InventorySaveData", &[("_inventoryList", "InventoryElementSaveData", 6, 0)]),
+                ("InventoryElementSaveData", &[("_itemList", "ItemSaveData", 6, 0)]),
+                ("ItemSaveData", &item_fields),
+            ];
+            let item = obj("ItemSaveData", vec![("_itemKey", key_value), ("_itemNo", u32v(8)), ("_slotNo", u32v(9))]);
+            let container = obj("InventoryElementSaveData", vec![("_itemList", list(vec![item]))]);
+            let raw = body(schema, &[obj("InventorySaveData", vec![("_inventoryList", list(vec![container]))])]);
+            let h = load(&[]);
+            unsafe { (*h).blocks = crate::save::Body::parse(&raw).unwrap().decode_blocks(&raw) };
+            let records = all_items(h);
+            unsafe { crimson_save_free(h) };
+            records
+        };
+        let records = list_of(("ItemKey", 4), u32v(7));
+        assert_eq!(records.len(), 1);
+        assert_eq!((records[0].item_key, records[0].item_no, records[0].slot_no), (7, 0, 0));
+        assert!(list_of(("uint64_t", 8), u64v(7)).is_empty());
+    }
 }

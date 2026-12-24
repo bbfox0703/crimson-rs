@@ -124,3 +124,80 @@ impl Body {
         encoder::encode_body(self, &raw[..self.schema.schema_end], blocks)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_synthetic::{TypeSpec, body, obj, schema_bytes, u32v};
+
+    const SCHEMA: &[TypeSpec] = &[
+        ("RootSaveData", &[("_id", "uint32_t", 0, 4), ("_list", "ItemSaveData", 6, 0)]),
+        ("EmptySaveData", &[]),
+        ("ItemSaveData", &[("_itemKey", "ItemKey", 0, 4)]),
+    ];
+
+    /// The schema names each type before its fields, so the names line up with
+    /// the fields that follow them, and the TOC starts where it ends.
+    #[test]
+    fn schema_and_toc_read_back() {
+        let raw = body(SCHEMA, &[obj("ItemSaveData", vec![("_itemKey", u32v(5))])]);
+        let parsed = Body::parse(&raw).unwrap();
+        assert_eq!(parsed.prefix[..], raw[..PREFIX_SIZE]);
+        let s = &parsed.schema;
+        assert_eq!((s.header_tag, s.header_zero, s.type_count, s.root_type.as_str()), (1, 0, 3, "RootSaveData"));
+        assert_eq!(s.schema_end, schema_bytes(SCHEMA).len());
+        let found: Vec<(u32, &str, Vec<_>)> = s
+            .types
+            .iter()
+            .map(|t| {
+                let fields = t.fields.iter();
+                let fields = fields.map(|f| (f.name.as_str(), f.type_name.as_str(), f.meta_kind, f.meta_size));
+                (t.index, t.name.as_str(), fields.collect())
+            })
+            .collect();
+        let expected: Vec<_> = (0u32..).zip(SCHEMA).map(|(i, (name, fields))| (i, *name, fields.to_vec())).collect();
+        assert_eq!(found, expected);
+        let id = &s.types[0].fields[0];
+        assert_eq!(id.end_offset - id.start_offset, 4 + 3 + 4 + 8 + 2 + 2 + 4);
+
+        assert_eq!((parsed.toc.toc_count, parsed.toc.stream_size as usize), (1, raw.len()));
+        let e = &parsed.toc.entries[0];
+        assert_eq!((e.class_index, e.entry_offset), (2, s.schema_end + 12));
+        assert_eq!((e.data_offset + e.data_size) as usize, raw.len());
+    }
+
+    /// A body cut anywhere before the end of its TOC is an error, never a
+    /// panic or a shorter table.
+    #[test]
+    fn truncated_body_is_an_error() {
+        let raw = body(SCHEMA, &[obj("ItemSaveData", vec![("_itemKey", u32v(5))])]);
+        let toc_header_end = schema_bytes(SCHEMA).len() + 12;
+        for len in 0..toc_header_end {
+            assert_eq!(Body::parse(&raw[..len]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof, "{len} bytes");
+        }
+        for len in toc_header_end..toc_header_end + 20 {
+            assert_eq!(Body::parse(&raw[..len]).unwrap_err().kind(), io::ErrorKind::InvalidData, "{len} bytes");
+        }
+        assert!(Body::parse(&raw[..toc_header_end + 20]).is_ok());
+    }
+
+    #[test]
+    fn wrong_magic_is_refused() {
+        let mut raw = body(SCHEMA, &[]);
+        raw[2] = 5;
+        let err = Body::parse(&raw).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("[FF, FF, 05, 00]"), "{err}");
+    }
+
+    /// One corrupt byte in a name is replaced; the rest of the schema reads.
+    #[test]
+    fn invalid_utf8_in_a_name_is_replaced() {
+        let mut raw = body(SCHEMA, &[]);
+        // Prefix (14), schema header (6), root name length (4).
+        raw[24] = 0xFF;
+        let parsed = Body::parse(&raw).unwrap();
+        assert_eq!(parsed.schema.types[0].name, "\u{FFFD}ootSaveData");
+        assert_eq!(parsed.schema.types[2].name, "ItemSaveData");
+    }
+}

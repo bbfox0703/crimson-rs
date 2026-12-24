@@ -1133,7 +1133,10 @@ fn try_decode_object_list_at(
     {
         count = read_u32(raw, body_cursor + 4);
         header_size = 18;
-        header_variant = "zero4_count_u32";
+        // With no elements both count positions read 0, so the header does not
+        // say which one it uses. The game writes the count right after the tag,
+        // and the variant is where an insert into this list puts the new count.
+        header_variant = if count == 0 { "zero1_count_u24" } else { "zero4_count_u32" };
     } else if prefix_u8 == 0 {
         count = read_u24(raw, body_cursor + 1);
         header_size = 18;
@@ -1357,5 +1360,786 @@ mod tests {
         drop(nested);
         drop(a);
         assert!(PayloadGuard::enter(100).is_some(), "the stack unwinds");
+    }
+
+    // ── Hand-built blocks ──────────────────────────────────────────────────
+
+    use crate::save::{Body, ScalarValue};
+    use crate::test_synthetic::{
+        FieldSpec, Obj, TypeSpec, Val, body, class_index, obj, schema_bytes, u16v, u32s, u32v,
+    };
+
+    /// `_field` is the one under test; the scalars around it show whether the
+    /// walk stays aligned on both sides.
+    const AROUND: (FieldSpec, FieldSpec) = (("_id", "uint32_t", 0, 4), ("_tail", "uint16_t", 0, 2));
+    const ID: u32 = 0xAABB_CCDD;
+    const TAIL: u16 = 0x5566;
+    const LEAF: TypeSpec = ("LeafSaveData", &[("_key", "uint32_t", 0, 4)]);
+
+    /// Body offset of the first field of the first of `blocks` blocks, whose
+    /// type has at most eight fields.
+    fn first_field_at(schema: &[TypeSpec], blocks: usize) -> usize {
+        schema_bytes(schema).len() + 12 + blocks * 20 + 2 + 1 + 4
+    }
+
+    /// A locator wrapper sitting at body offset `at`, then `payload`. The
+    /// wrapper states the offset right after itself.
+    fn wrapped(at: usize, class: u16, mask: u8, payload: &[u8]) -> Vec<u8> {
+        let mut w = wrapper_to(class, mask, at + 18);
+        w.extend(payload);
+        w
+    }
+
+    /// The 18 wrapper bytes alone, stating `payload_offset`.
+    fn wrapper_to(class: u16, mask: u8, payload_offset: usize) -> Vec<u8> {
+        let mut w = vec![1, 0, mask];
+        w.extend(class.to_le_bytes());
+        w.push(0);
+        w.extend([0xFF; 8]);
+        w.extend((payload_offset as u32).to_le_bytes());
+        w
+    }
+
+    /// `[u32 0][fields][u32 size]`, the size counting everything before it.
+    fn payload(fields: &[u8]) -> Vec<u8> {
+        let mut p = vec![0; 4];
+        p.extend(fields);
+        p.extend((p.len() as u32).to_le_bytes());
+        p
+    }
+
+    fn leaf_payload(key: u32) -> Vec<u8> {
+        payload(&key.to_le_bytes())
+    }
+
+    /// The blocks of `raw`.
+    fn decode(raw: &[u8]) -> Vec<ObjectBlock> {
+        Body::parse(raw).unwrap().decode_blocks(raw)
+    }
+
+    fn reencode(raw: &[u8]) -> io::Result<Vec<u8>> {
+        Body::parse(raw).unwrap().write(raw, &decode(raw))
+    }
+
+    fn u32_of(f: &DecodedField) -> u32 {
+        match f.value {
+            FieldValue::Scalar(ScalarValue::U32(v)) => v,
+            ref other => panic!("{} is not a u32: {other:?}", f.name),
+        }
+    }
+
+    fn u16_of(f: &DecodedField) -> u16 {
+        match f.value {
+            FieldValue::Scalar(ScalarValue::U16(v)) => v,
+            ref other => panic!("{} is not a u16: {other:?}", f.name),
+        }
+    }
+
+    fn list_of(f: &DecodedField) -> (u32, &'static str, &[u8], &[ObjectBlock]) {
+        match &f.value {
+            FieldValue::ObjectList { count, header_variant, header_bytes, elements } => {
+                (*count, header_variant, header_bytes, elements)
+            }
+            other => panic!("{} is not a list: {other:?}", f.name),
+        }
+    }
+
+    fn child_of(f: &DecodedField) -> Option<&ObjectBlock> {
+        match &f.value {
+            FieldValue::Locator { child, .. } => child.as_deref(),
+            other => panic!("{} is not a locator: {other:?}", f.name),
+        }
+    }
+
+    /// A body whose only block is `_id`, `_field` (these bytes), `_tail`, and
+    /// the offset `_field` starts at.
+    fn around(kind: u16, size: u16, field: impl Fn(usize) -> Vec<u8>) -> (Vec<u8>, usize) {
+        let fields = [AROUND.0, ("_field", "uint32_t", kind, size), AROUND.1];
+        let schema: &[TypeSpec] = &[("RootSaveData", &fields), LEAF];
+        let at = first_field_at(schema, 1) + 4;
+        let root = obj(
+            "RootSaveData",
+            vec![("_id", u32v(ID)), ("_field", Val::Verbatim(field(at))), ("_tail", u16v(TAIL))],
+        );
+        (body(schema, &[root]), at)
+    }
+
+    /// Every dynamic-array header layout yields the same two elements, keeps
+    /// its header and trailer bytes apart from them, and leaves the scalars on
+    /// both sides aligned.
+    #[test]
+    fn dynamic_array_header_variants_decode_and_round_trip() {
+        let data: Vec<u8> = [11u32, 22].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cases: [(&str, &[u8], &[u8]); 7] = [
+            ("prefix_00xx0100", &[0, 0, 6, 1, 0, 2, 0, 0, 0], &[1; 5]),
+            ("prefix_00xx0100", &[0, 0, 1, 1, 0, 2, 0, 0, 0], &[1; 5]),
+            ("prefix_00xx0100_notrailer", &[0, 0, 6, 1, 0, 2, 0, 0, 0], &[]),
+            ("marker_prefix", &[1, 1, 1, 0, 2, 0, 0, 0], &[1]),
+            ("marker_prefix", &[1, 0, 2, 0, 0, 0], &[]),
+            ("compact", &[0, 0, 2, 0, 0, 0], &[]),
+            ("generic", &[2, 2, 0, 0, 0], &[]),
+        ];
+        for (variant, header, trailer) in cases {
+            let (raw, at) = around(3, 4, |_| [header, &data, trailer].concat());
+            let b = &decode(&raw)[0];
+            assert_eq!(u32_of(&b.fields[0]), ID, "{variant}");
+            assert_eq!(u16_of(&b.fields[2]), TAIL, "{variant}");
+            let f = &b.fields[1];
+            let FieldValue::DynamicArray { count, bytes, header_variant, header_bytes, trailer_bytes } = &f.value
+            else {
+                panic!("{variant}: {:?}", f.value)
+            };
+            assert_eq!((*header_variant, f.note.as_str()), (variant, variant));
+            assert_eq!((*count, bytes), (2, &data), "{variant}");
+            assert_eq!((header_bytes.as_slice(), trailer_bytes.as_slice()), (header, trailer), "{variant}");
+            assert_eq!((f.start, f.end), (at, at + header.len() + data.len() + trailer.len()), "{variant}");
+            assert!(b.undecoded_ranges.is_empty() && b.trailing_pad.is_empty(), "{variant}");
+            assert_eq!(reencode(&raw).unwrap(), raw, "{variant}");
+        }
+    }
+
+    /// An all-zero header is an empty list with its count after the tag, the
+    /// one place the game writes it.
+    #[test]
+    fn empty_object_list_has_its_count_after_the_tag() {
+        let (raw, _) = around(6, 0, |_| vec![0; 18]);
+        let b = &decode(&raw)[0];
+        let (count, variant, header, elements) = list_of(&b.fields[1]);
+        assert_eq!((count, variant, header, elements.len()), (0, "zero1_count_u24", &[0u8; 18][..], 0));
+        assert_eq!((u32_of(&b.fields[0]), u16_of(&b.fields[2])), (ID, TAIL));
+        assert_eq!(reencode(&raw).unwrap(), raw);
+    }
+
+    /// Every object-list header layout, four bytes of leading pad included,
+    /// yields the same two elements, and the header is kept byte for byte.
+    #[test]
+    fn object_list_header_variants_decode_and_round_trip() {
+        let zeros = [0u8; 14];
+        let cases: [(&str, Vec<u8>); 6] = [
+            ("zero1_count_u24", [&[0, 2, 0, 0], &zeros[..]].concat()),
+            ("zero4_count_u32", [&[0, 0, 0, 0, 2, 0, 0, 0], &zeros[..10]].concat()),
+            ("marker_run_plus_zeros", [&[1, 1, 0, 2, 0, 0, 0], &zeros[..13]].concat()),
+            ("ones_then_count", [&[1, 1, 1, 0, 2, 0, 0, 0], &[7u8; 13][..]].concat()),
+            ("one_count_u16be", [&[1, 0, 2], &[7u8; 16][..]].concat()),
+            ("zero1_count_u24", [&[9, 9, 9, 9, 0, 2, 0, 0], &zeros[..]].concat()),
+        ];
+        for (variant, header) in cases {
+            for kind in [6, 7] {
+                let (raw, at) = around(kind, 0, |at| {
+                    let mut b = header.clone();
+                    for key in [101, 102] {
+                        b.extend(wrapped(at + b.len(), 1, 1, &leaf_payload(key)));
+                    }
+                    b
+                });
+                let b = &decode(&raw)[0];
+                assert_eq!((u32_of(&b.fields[0]), u16_of(&b.fields[2])), (ID, TAIL), "{variant}");
+                let (count, found, header_bytes, elements) = list_of(&b.fields[1]);
+                assert_eq!((count, found, b.fields[1].note.as_str()), (2, variant, variant));
+                assert_eq!(header_bytes, header, "{variant}");
+                let keys: Vec<u32> = elements.iter().map(|e| u32_of(&e.fields[0])).collect();
+                assert_eq!(keys, [101, 102], "{variant}");
+                // An element's range covers its wrapper (18) and payload (12).
+                let first = (at + header.len()) as u32;
+                let ranges: Vec<_> = elements.iter().map(|e| (e.data_offset, e.data_size)).collect();
+                assert_eq!(ranges, [(first, 30), (first + 30, 30)], "{variant}");
+                assert!(b.undecoded_ranges.is_empty() && b.trailing_pad.is_empty(), "{variant}");
+                assert_eq!(reencode(&raw).unwrap(), raw, "{variant}");
+            }
+        }
+    }
+
+    /// An array read by the marker rule may hold up to 0xFFFF elements, and one
+    /// with the `00 00 xx 01 00` header and no trailer up to 0xFFF.
+    #[test]
+    fn dynamic_array_counts_are_believed_up_to_their_bounds() {
+        let array = |header: &[u8], count: u32| {
+            let (raw, _) = around(3, 1, |_| {
+                let mut b = [header, &count.to_le_bytes()].concat();
+                b.resize(b.len() + count as usize, 0x33);
+                b
+            });
+            let b = decode(&raw).remove(0);
+            assert_eq!((u32_of(&b.fields[0]), u16_of(&b.fields[2])), (ID, TAIL), "{count}");
+            (raw, b)
+        };
+        for count in [0x100, 0xFFFF] {
+            let (raw, b) = array(&[0], count);
+            assert!(matches!(&b.fields[1].value, FieldValue::DynamicArray { count: c, bytes, .. }
+                if *c == count && bytes.len() == count as usize));
+            assert_eq!(b.fields[2].kind, FieldKind::FixedPrefix, "the marker rule explains {count} elements");
+            assert_eq!(reencode(&raw).unwrap(), raw);
+        }
+        let header = [0, 0, 6, 1, 0];
+        let (raw, b) = array(&header, 0xFFF);
+        assert_eq!(reencode(&raw).unwrap(), raw);
+        assert_eq!(b.fields[1].note, "prefix_00xx0100_notrailer");
+        assert!(matches!(&b.fields[1].value, FieldValue::DynamicArray { count: 0xFFF, bytes, .. } if bytes.len() == 0xFFF));
+        assert_ne!(array(&header, 0x1000).1.fields[1].note, "prefix_00xx0100_notrailer");
+    }
+
+    /// The optional `0x01` after a marker-prefixed array is taken from the
+    /// field's own region: not from the scalar behind it, nor past the body.
+    #[test]
+    fn marker_array_trailer_stays_inside_the_region() {
+        let fields = [("_arr", "uint32_t", 3, 4), ("_tail", "uint16_t", 0, 2)];
+        let schema: &[TypeSpec] = &[("RootSaveData", &fields)];
+        let array = [&[1, 0, 1, 0, 0, 0][..], &8u32.to_le_bytes()].concat();
+        for tail in [Some(0x0101u16), None] {
+            let mut present = vec![("_arr", Val::Verbatim(array.clone()))];
+            present.extend(tail.map(|v| ("_tail", u16v(v))));
+            let raw = body(schema, &[obj("RootSaveData", present)]);
+            let b = &decode(&raw)[0];
+            assert_eq!(b.fields[0].note, "marker_prefix");
+            assert!(matches!(&b.fields[0].value, FieldValue::DynamicArray { count: 1, trailer_bytes, .. }
+                if trailer_bytes.is_empty()), "{tail:?}");
+            if let Some(v) = tail {
+                assert_eq!(u16_of(&b.fields[1]), v);
+            }
+            assert_eq!(reencode(&raw).unwrap(), raw, "{tail:?}");
+        }
+    }
+
+    /// A marker-run header of an empty list may be the last thing before the
+    /// tail.
+    #[test]
+    fn empty_marker_run_list_may_end_its_region() {
+        let header = [&[1, 0][..], &[0; 17]].concat();
+        let (raw, _) = around(6, 0, |_| header.clone());
+        let b = &decode(&raw)[0];
+        let (count, variant, header_bytes, elements) = list_of(&b.fields[1]);
+        assert_eq!((count, variant, elements.len()), (0, "marker_run_plus_zeros", 0));
+        assert_eq!(header_bytes, header);
+        assert_eq!(reencode(&raw).unwrap(), raw);
+    }
+
+    /// The wrapper's reserved byte and its two sentinels keep their own places
+    /// on a locator child and on a list element, and are written back there.
+    #[test]
+    fn wrapper_reserved_and_sentinels_are_kept_apart() {
+        let stamped = |at: usize| {
+            let mut w = wrapped(at, 1, 1, &leaf_payload(5));
+            w[5] = 0xA5;
+            w[6..10].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+            w[10..14].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+            w
+        };
+        let check = |w: &ObjectLocatorWrapper| {
+            assert_eq!((w.type_index, w.child_reserved), (1, 0xA5));
+            assert_eq!((w.sentinel1, w.sentinel2), (0x1111_1111, 0x2222_2222));
+        };
+        let (raw, _) = around(4, 8, stamped);
+        let b = &decode(&raw)[0];
+        let FieldValue::Locator { child_reserved, child_sentinel1, child_sentinel2, .. } = b.fields[1].value else {
+            panic!("{:?}", b.fields[1].value)
+        };
+        assert_eq!((child_reserved, child_sentinel1, child_sentinel2), (0xA5, 0x1111_1111, 0x2222_2222));
+        check(child_of(&b.fields[1]).unwrap().locator_wrapper.as_ref().unwrap());
+        assert_eq!(reencode(&raw).unwrap(), raw);
+
+        let (raw, _) = around(6, 0, |at| [&[0, 1, 0, 0][..], &[0; 14], &stamped(at + 18)].concat());
+        let b = &decode(&raw)[0];
+        check(list_of(&b.fields[1]).3[0].locator_wrapper.as_ref().unwrap());
+        assert_eq!(reencode(&raw).unwrap(), raw);
+    }
+
+    /// A 16-byte presence mask, the widest one, on a block and on its child.
+    #[test]
+    fn widest_mask_is_read_on_blocks_and_children() {
+        let mut fields: Vec<FieldSpec> = vec![("_absent", "uint8_t", 0, 1); 128];
+        fields[126] = ("_next", "WideSaveData", 4, 8);
+        fields[127] = ("_last", "uint32_t", 0, 4);
+        let schema: &[TypeSpec] = &[("WideSaveData", &fields)];
+        let kid = obj("WideSaveData", vec![("_last", u32v(6))]);
+        let raw = body(schema, &[obj("WideSaveData", vec![("_next", Val::Child(kid)), ("_last", u32v(7))])]);
+        let b = &decode(&raw)[0];
+        assert_eq!((b.mask_byte_count, u32_of(&b.fields[127])), (16, 7));
+        let kid = child_of(&b.fields[126]).unwrap();
+        assert_eq!((kid.mask_byte_count, u32_of(&kid.fields[127])), (16, 6));
+        assert_eq!(reencode(&raw).unwrap(), raw);
+    }
+
+    /// A list whose count is larger than what follows keeps the elements it
+    /// could read, and its stated count.
+    #[test]
+    fn object_list_stops_at_the_first_unreadable_element() {
+        let (raw, _) = around(6, 0, |at| {
+            let mut b = [&[0, 5, 0, 0][..], &[0; 14]].concat();
+            b.extend(wrapped(at + b.len(), 1, 1, &leaf_payload(7)));
+            b
+        });
+        let b = &decode(&raw)[0];
+        let (count, _, _, elements) = list_of(&b.fields[1]);
+        assert_eq!((count, elements.len()), (5, 1));
+        assert_eq!(u32_of(&elements[0].fields[0]), 7);
+        assert_eq!(u16_of(&b.fields[2]), TAIL);
+        // The marker rule does not explain such a list: the legacy walk read it.
+        assert_eq!(b.fields[2].kind, FieldKind::FixedSuffix);
+        assert_eq!(reencode(&raw).unwrap(), raw);
+    }
+
+    /// A field no decoder can read stops the forward walk: it is `Unknown`,
+    /// its bytes are the block's one undecoded range, the scalars on both
+    /// sides still read, and the block is refused for re-encoding.
+    #[test]
+    fn unreadable_field_is_reported_as_an_undecoded_range() {
+        let huge_count = |tag: &[u8]| [tag, &[0xFF; 4], &[0; 20]].concat();
+        let cases: [(u16, u16, Vec<u8>); 10] = [
+            (1, 1, huge_count(&[])),
+            (3, 4, huge_count(&[2])),
+            // Marker prefix whose array does not fit.
+            (3, 4, huge_count(&[1, 1, 0])),
+            // Mask byte count past 16.
+            (4, 8, vec![0xFF; 20]),
+            // No plausible mask byte count within the prefix scan.
+            (5, 8, vec![0xFF; 20]),
+            // A wrapper cut short by a 16-byte mask.
+            (4, 8, [&[16, 0][..], &[0; 18]].concat()),
+            (6, 0, vec![0xFF; 30]),
+            // A big-endian count header, which is 19 bytes, one byte short.
+            (6, 0, [&[1, 0, 2][..], &[7; 15]].concat()),
+            // A kind the format does not have, and a scalar of no size.
+            (9, 4, vec![0; 20]),
+            (0, 0, vec![0; 20]),
+        ];
+        for (kind, size, bytes) in cases {
+            let (raw, at) = around(kind, size, |_| bytes.clone());
+            let b = &decode(&raw)[0];
+            let what = format!("kind {kind}");
+            assert_eq!((u32_of(&b.fields[0]), u16_of(&b.fields[2])), (ID, TAIL), "{what}");
+            assert_eq!(b.fields[1].kind, FieldKind::Unknown, "{what}");
+            assert!(matches!(b.fields[1].value, FieldValue::None), "{what}");
+            assert_eq!(b.undecoded_ranges, [(at, at + bytes.len())], "{what}");
+            let err = reencode(&raw).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains(&format!("{} undecoded bytes", bytes.len())), "{what}: {err}");
+        }
+    }
+
+    /// Too few bytes for a field's fixed header: the residue is short enough
+    /// to be kept as pad, and the field is still `Unknown`.
+    #[test]
+    fn field_cut_short_is_unknown_and_its_bytes_become_pad() {
+        for (kind, size, fill, len) in
+            [(1, 1, 1, 3), (3, 4, 1, 4), (4, 8, 1, 16), (5, 8, 0, 6), (6, 0, 1, 16), (6, 0, 0, 15)]
+        {
+            let (raw, _) = around(kind, size, |_| vec![fill; len]);
+            let b = &decode(&raw)[0];
+            assert_eq!(b.fields[1].kind, FieldKind::Unknown, "kind {kind}");
+            assert_eq!(b.trailing_pad, vec![fill; len], "kind {kind}");
+            assert_eq!(u16_of(&b.fields[2]), TAIL);
+            let err = reencode(&raw).unwrap_err().to_string();
+            assert!(err.contains("field 1 (_field) was not decoded"), "{err}");
+        }
+    }
+
+    /// Scalars that do not fit the block are left `Unknown`: the tail is read
+    /// first, and what is left over is not split between the others.
+    #[test]
+    fn block_too_small_for_its_scalars_leaves_them_unknown() {
+        let schema: &[TypeSpec] =
+            &[("RootSaveData", &[("_a", "uint32_t", 0, 4), ("_b", "uint32_t", 0, 4), ("_c", "uint16_t", 2, 2)])];
+        let root = |b: Vec<u8>| {
+            obj("RootSaveData", vec![("_a", Val::Verbatim(vec![])), ("_b", Val::Verbatim(b)), ("_c", u16v(TAIL))])
+        };
+        let raw = body(schema, &[root(vec![7, 8, 9])]);
+        let b = &decode(&raw)[0];
+        assert_eq!(b.fields[0].kind, FieldKind::Unknown);
+        assert_eq!(b.fields[1].kind, FieldKind::Unknown);
+        assert_eq!((b.fields[2].kind, u16_of(&b.fields[2])), (FieldKind::FixedSuffix, TAIL));
+        assert_eq!(b.trailing_pad, [7, 8, 9]);
+
+        // `_b` takes everything the tail left, so nothing remains for `_a`.
+        let raw = body(schema, &[root(vec![7, 0, 0, 0])]);
+        let b = &decode(&raw)[0];
+        assert_eq!((b.fields[0].kind, b.fields[1].kind), (FieldKind::Unknown, FieldKind::FixedSuffix));
+        assert_eq!(u32_of(&b.fields[1]), 7);
+        assert!(b.trailing_pad.is_empty() && b.undecoded_ranges.is_empty());
+    }
+
+    /// Up to 16 stray bytes between the forward walk and the tail are the
+    /// block's trailing pad and round-trip; 17 are an undecoded range.
+    #[test]
+    fn stray_bytes_are_pad_up_to_sixteen() {
+        for len in [1, 16, 17] {
+            let array = [&[2, 1, 0, 0, 0][..], &5u32.to_le_bytes()].concat();
+            let (raw, at) = around(3, 4, |_| [&array[..], &vec![0xEE; len]].concat());
+            let b = &decode(&raw)[0];
+            assert_eq!(b.fields[1].kind, FieldKind::DynamicArray);
+            assert_eq!(u16_of(&b.fields[2]), TAIL);
+            let stray = (at + array.len(), at + array.len() + len);
+            if len <= 16 {
+                assert_eq!(b.trailing_pad, vec![0xEE; len]);
+                assert!(b.undecoded_ranges.is_empty());
+                assert_eq!(reencode(&raw).unwrap(), raw);
+            } else {
+                assert!(b.trailing_pad.is_empty());
+                assert_eq!(b.undecoded_ranges, [stray]);
+                assert!(reencode(&raw).is_err());
+            }
+        }
+    }
+
+    /// Without its absence marker an absent array makes the block fall back to
+    /// the legacy walk, which records no marker for it.
+    #[test]
+    fn absent_array_without_its_marker_uses_the_legacy_walk() {
+        let schema: &[TypeSpec] =
+            &[("RootSaveData", &[("_id", "uint32_t", 0, 4), ("_keys", "uint32_t", 3, 4), ("_tail", "uint16_t", 0, 2)])];
+        let marked = body(schema, &[obj("RootSaveData", vec![("_id", u32v(ID)), ("_tail", u16v(TAIL))])]);
+        let b = &decode(&marked)[0];
+        let marker_at = first_field_at(schema, 1) + 4;
+        assert!(b.fields[1].absent_marker);
+        assert_eq!((b.fields[1].start, b.fields[1].end), (marker_at, marker_at + 1));
+        assert_eq!(b.fields[2].kind, FieldKind::FixedPrefix);
+
+        // Same block with the marker byte cut out of the data and the sizes.
+        let mut raw = marked.clone();
+        raw.remove(marker_at);
+        let toc = schema_bytes(schema).len();
+        let end = raw.len() as u32;
+        raw[toc + 8..toc + 12].copy_from_slice(&end.to_le_bytes());
+        raw[toc + 28..toc + 32].copy_from_slice(&(b.data_size - 1).to_le_bytes());
+        let b = &decode(&raw)[0];
+        assert!(!b.fields[1].absent_marker && b.fields[1].kind == FieldKind::Absent);
+        assert_eq!((u32_of(&b.fields[0]), u16_of(&b.fields[2])), (ID, TAIL));
+        assert_eq!(reencode(&raw).unwrap(), raw);
+    }
+
+    /// A kind-5 locator's wrapper is found behind its prefix bytes, which are
+    /// kept for the encoder.
+    #[test]
+    fn kind5_locator_prefix_is_found_and_kept() {
+        for prefix in [&[][..], &[1], &[0, 0, 0], &[0xFF; 8]] {
+            let (raw, at) =
+                around(5, 8, |at| [prefix, &wrapped(at + prefix.len(), 1, 1, &leaf_payload(31))].concat());
+            let b = &decode(&raw)[0];
+            let FieldValue::Locator { wrapper_prefix, child: Some(child), inline_child, .. } = &b.fields[1].value
+            else {
+                panic!("{prefix:?}: {:?}", b.fields[1].value)
+            };
+            assert_eq!((wrapper_prefix.as_slice(), *inline_child), (prefix, true));
+            assert_eq!((child.class_name.as_str(), u32_of(&child.fields[0])), ("LeafSaveData", 31));
+            assert_eq!(child.data_offset as usize, at + prefix.len() + 18, "the payload follows the wrapper");
+            assert_eq!(child.data_size, 12);
+            assert_eq!(u16_of(&b.fields[2]), TAIL);
+            assert_eq!(reencode(&raw).unwrap(), raw);
+        }
+    }
+
+    /// A child payload stored elsewhere in the body is read through the
+    /// wrapper's stated offset, does not move the outer walk, and cannot be
+    /// re-encoded.
+    #[test]
+    fn child_payload_away_from_its_wrapper_is_followed() {
+        let schema: &[TypeSpec] =
+            &[("RootSaveData", &[("_blob", "uint8_t", 1, 1), ("_child", "LeafSaveData", 4, 8)]), LEAF];
+        let blob = leaf_payload(4242);
+        let stored_at = first_field_at(schema, 1) + 4;
+        let root = obj(
+            "RootSaveData",
+            vec![
+                ("_blob", Val::Inline(blob.len() as u32, blob.clone())),
+                ("_child", Val::Verbatim(wrapper_to(1, 1, stored_at))),
+            ],
+        );
+        let raw = body(schema, &[root]);
+        let b = &decode(&raw)[0];
+        let f = &b.fields[1];
+        assert_eq!(f.end - f.start, 18, "the field is the wrapper alone");
+        let FieldValue::Locator { inline_child, child_payload_offset, .. } = f.value else { panic!() };
+        assert_eq!((inline_child, child_payload_offset as usize), (false, stored_at));
+        let child = child_of(f).unwrap();
+        assert_eq!((child.data_offset as usize, child.data_size as usize), (stored_at, blob.len()));
+        assert_eq!(u32_of(&child.fields[0]), 4242);
+        assert!(b.undecoded_ranges.is_empty());
+        let err = reencode(&raw).unwrap_err().to_string();
+        assert!(err.contains("field 1 (_child) has a locator child away from its wrapper"), "{err}");
+    }
+
+    /// A list element whose payload sits elsewhere is read through its offset;
+    /// its range is the payload, while the list field covers the wrapper.
+    #[test]
+    fn list_element_payload_away_from_its_wrapper_is_followed() {
+        let schema: &[TypeSpec] =
+            &[("RootSaveData", &[("_blob", "uint8_t", 1, 1), ("_list", "LeafSaveData", 6, 0)]), LEAF];
+        let blob = leaf_payload(4242);
+        let stored_at = first_field_at(schema, 1) + 4;
+        let list = [&[0, 1, 0, 0][..], &[0; 14], &wrapper_to(1, 1, stored_at)].concat();
+        let raw = body(
+            schema,
+            &[obj(
+                "RootSaveData",
+                vec![("_blob", Val::Inline(blob.len() as u32, blob.clone())), ("_list", Val::Verbatim(list))],
+            )],
+        );
+        let b = &decode(&raw)[0];
+        let (count, _, _, elements) = list_of(&b.fields[1]);
+        assert_eq!((count, elements.len()), (1, 1));
+        assert_eq!(u32_of(&elements[0].fields[0]), 4242);
+        assert_eq!((elements[0].data_offset as usize, elements[0].data_size as usize), (stored_at, blob.len()));
+        assert_eq!(b.fields[1].end - b.fields[1].start, 18 + 18);
+        assert_eq!(elements[0].locator_wrapper.as_ref().unwrap().payload_offset as usize, stored_at);
+    }
+
+    /// Inline bytes in front of a field that needs the legacy walk are read by
+    /// that walk too, and end where their count says.
+    #[test]
+    fn legacy_walk_reads_inline_bytes() {
+        let schema: &[TypeSpec] =
+            &[("RootSaveData", &[("_text", "char16_t", 1, 2), ("_arr", "uint32_t", 3, 4), ("_tail", "uint16_t", 0, 2)])];
+        let array = [&[1, 0, 1, 0, 0, 0][..], &8u32.to_le_bytes()].concat();
+        let raw = body(
+            schema,
+            &[obj(
+                "RootSaveData",
+                vec![("_text", Val::Inline(2, vec![1, 2, 3, 4])), ("_arr", Val::Verbatim(array)), ("_tail", u16v(TAIL))],
+            )],
+        );
+        let b = &decode(&raw)[0];
+        assert!(matches!(&b.fields[0].value, FieldValue::InlineBytes { count: 2, bytes } if bytes == &[1, 2, 3, 4]));
+        assert_eq!((b.fields[0].kind, b.fields[0].end - b.fields[0].start), (FieldKind::InlineBytes, 4 + 4));
+        assert_eq!(b.fields[1].note, "marker_prefix");
+        assert_eq!(u16_of(&b.fields[2]), TAIL);
+        assert_eq!(reencode(&raw).unwrap(), raw);
+    }
+
+    /// A wrapper naming a class the schema lacks has no child; as a list
+    /// element it is a placeholder, and the elements after it still decode.
+    /// Neither can be re-encoded.
+    #[test]
+    fn unknown_child_class_keeps_the_wrapper_only() {
+        let (raw, at) = around(4, 8, |at| wrapper_to(99, 1, at + 18));
+        let b = &decode(&raw)[0];
+        let FieldValue::Locator { child_type_index, child_type_name, child: None, inline_child, .. } =
+            &b.fields[1].value
+        else {
+            panic!("{:?}", b.fields[1].value)
+        };
+        assert_eq!((*child_type_index, child_type_name.as_str(), *inline_child), (99, "<type_99>", false));
+        assert_eq!((b.fields[1].start, b.fields[1].end), (at, at + 18));
+        assert_eq!(u16_of(&b.fields[2]), TAIL);
+        let err = reencode(&raw).unwrap_err().to_string();
+        assert!(err.contains("'_field': locator with no child"), "{err}");
+
+        let (raw, at) = around(6, 0, |at| {
+            let mut b = [&[0, 2, 0, 0][..], &[0; 14]].concat();
+            b.extend(wrapper_to(99, 1, at + b.len() + 18));
+            b.extend(wrapped(at + b.len(), 1, 1, &leaf_payload(8)));
+            b
+        });
+        let b = &decode(&raw)[0];
+        let (count, _, _, elements) = list_of(&b.fields[1]);
+        assert_eq!((count, elements.len()), (2, 2));
+        assert_eq!((elements[0].class_index, elements[0].class_name.as_str()), (99, "<type_99>"));
+        assert_eq!((elements[0].data_offset as usize, elements[0].data_size), (at + 18, 18));
+        assert!(elements[0].fields.is_empty() && elements[0].mask_bytes.is_empty());
+        assert_eq!(elements[0].locator_wrapper.as_ref().unwrap().payload_offset as usize, at + 36);
+        assert_eq!(u32_of(&elements[1].fields[0]), 8);
+        // The marker rule explains no placeholder, so the legacy walk read it.
+        assert_eq!(b.fields[2].kind, FieldKind::FixedSuffix);
+        let err = reencode(&raw).unwrap_err().to_string();
+        assert!(err.contains("_field[0] is a placeholder"), "{err}");
+    }
+
+    /// A child object the marker rule does not explain (here an array with
+    /// another header) is read field by field, every kind included, and the
+    /// bytes left before its trailing size are kept as its pad.
+    #[test]
+    fn child_payload_legacy_walk_reads_every_kind_and_keeps_the_pad() {
+        let kid: &[FieldSpec] = &[
+            ("_a", "uint32_t", 0, 4),
+            ("_absent", "uint32_t", 0, 4),
+            ("_text", "char", 1, 1),
+            ("_keys", "uint32_t", 3, 4),
+            ("_leaf", "LeafSaveData", 4, 8),
+            ("_leaf5", "LeafSaveData", 5, 8),
+            ("_list", "LeafSaveData", 6, 0),
+        ];
+        let schema: &[TypeSpec] = &[("RootSaveData", &[("_kid", "KidSaveData", 4, 8)]), ("KidSaveData", kid), LEAF];
+        let at = first_field_at(schema, 1);
+        let mut fields = 77u32.to_le_bytes().to_vec();
+        fields.extend([2, 0, 0, 0, b'h', b'i']);
+        fields.extend([0, 0, 6, 1, 0, 1, 0, 0, 0, 55, 0, 0, 0, 1, 1, 1, 1, 1]);
+        // Fields start after the kid's wrapper (18) and reserved u32 (4).
+        fields.extend(wrapped(at + 22 + fields.len(), 2, 1, &leaf_payload(1)));
+        fields.push(1);
+        fields.extend(wrapped(at + 22 + fields.len(), 2, 1, &leaf_payload(2)));
+        fields.extend([0, 1, 0, 0]);
+        fields.extend([0; 14]);
+        fields.extend(wrapped(at + 22 + fields.len(), 2, 1, &leaf_payload(3)));
+        fields.extend([0xEE; 3]);
+        let mut kid_payload = payload(&fields);
+        kid_payload[..4].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+        let root = obj("RootSaveData", vec![("_kid", Val::Verbatim(wrapped(at, 1, 0b111_1101, &kid_payload)))]);
+        let raw = body(schema, &[root]);
+
+        let b = &decode(&raw)[0];
+        let kid = child_of(&b.fields[0]).unwrap();
+        assert_eq!((kid.reserved_u32, kid.data_size as usize), (0x0102_0304, kid_payload.len()));
+        assert_eq!(kid.trailing_pad, [0xEE; 3]);
+        assert_eq!(u32_of(&kid.fields[0]), 77);
+        assert_eq!(kid.fields[1].kind, FieldKind::Absent);
+        assert!(matches!(&kid.fields[2].value, FieldValue::InlineBytes { count: 2, bytes } if bytes == b"hi"));
+        assert!(matches!(&kid.fields[3].value,
+            FieldValue::DynamicArray { count: 1, bytes, .. } if bytes == &55u32.to_le_bytes()));
+        assert_eq!(u32_of(&child_of(&kid.fields[4]).unwrap().fields[0]), 1);
+        assert_eq!(u32_of(&child_of(&kid.fields[5]).unwrap().fields[0]), 2);
+        assert_eq!(u32_of(&list_of(&kid.fields[6]).3[0].fields[0]), 3);
+        assert_eq!(reencode(&raw).unwrap(), raw);
+    }
+
+    /// A field a child object cannot decode ends its walk; the trailing size
+    /// still locates the end, so the fields after the child stay aligned.
+    #[test]
+    fn unreadable_field_in_a_child_does_not_desync_the_parent() {
+        let cases: [(u16, u16, Vec<u8>); 6] = [
+            // A scalar wider than the rest of the block.
+            (0, 64, vec![]),
+            (1, 1, vec![0xFF; 4]),
+            (3, 4, vec![2, 0xFF, 0xFF, 0xFF, 0xFF]),
+            (4, 8, vec![0xFF; 20]),
+            (5, 8, vec![0xFF; 20]),
+            (6, 0, vec![0xFF; 24]),
+        ];
+        for (kind, size, bytes) in cases {
+            let kid = [("_bad", "uint32_t", kind, size)];
+            let root = [("_kid", "KidSaveData", 4, 8), AROUND.1];
+            let schema: &[TypeSpec] = &[("RootSaveData", &root), ("KidSaveData", &kid)];
+            let at = first_field_at(schema, 1);
+            let raw = body(
+                schema,
+                &[obj(
+                    "RootSaveData",
+                    vec![("_kid", Val::Verbatim(wrapped(at, 1, 1, &payload(&bytes)))), ("_tail", u16v(TAIL))],
+                )],
+            );
+            let b = &decode(&raw)[0];
+            assert_eq!(u16_of(&b.fields[1]), TAIL, "kind {kind}");
+            let kid = child_of(&b.fields[0]).unwrap_or_else(|| panic!("kind {kind}: no child"));
+            assert_eq!(kid.fields[0].kind, FieldKind::Unknown, "kind {kind}");
+            assert_eq!(kid.trailing_pad, bytes, "kind {kind}");
+            let err = reencode(&raw).unwrap_err().to_string();
+            assert!(err.contains("_kid.field 0 (_bad) was not decoded"), "kind {kind}: {err}");
+        }
+    }
+
+    /// A child payload with a field kind the format does not have, or without
+    /// its trailing size, does not decode: the locator has no child. That holds
+    /// too when the last field ends the block and its value looks like a size.
+    #[test]
+    fn child_payload_that_cannot_be_delimited_is_dropped() {
+        for (kind, size, value, stated_size) in [(9, 4, u32::MAX, 8u32), (0, 4, u32::MAX, 0xDEAD), (0, 8, 4, 0)] {
+            let kid = [("_x", "uint64_t", kind, size)];
+            let root = [("_kid", "KidSaveData", 4, 8)];
+            let schema: &[TypeSpec] = &[("RootSaveData", &root), ("KidSaveData", &kid)];
+            let at = first_field_at(schema, 1);
+            let mut p = vec![0; 4];
+            p.extend(value.to_le_bytes());
+            p.extend(stated_size.to_le_bytes());
+            let raw = body(schema, &[obj("RootSaveData", vec![("_kid", Val::Verbatim(wrapped(at, 1, 1, &p)))])]);
+            let b = &decode(&raw)[0];
+            assert!(child_of(&b.fields[0]).is_none(), "kind {kind}, {size} bytes");
+            assert_eq!(b.fields[0].end - b.fields[0].start, 18);
+            assert_eq!(b.trailing_pad, p, "the payload bytes are what is left over");
+        }
+    }
+
+    /// A payload offset pointing back at an enclosing payload ends the descent
+    /// instead of recursing forever.
+    #[test]
+    fn locator_cycle_ends_the_descent() {
+        let schema: &[TypeSpec] = &[("NodeSaveData", &[("_next", "NodeSaveData", 4, 8)])];
+        let at = first_field_at(schema, 1);
+        // The outer payload's own `_next` names the outer payload again.
+        let inner = wrapper_to(0, 1, at + 18);
+        let raw = body(
+            schema,
+            &[obj("NodeSaveData", vec![("_next", Val::Verbatim(wrapped(at, 0, 1, &payload(&inner))))])],
+        );
+        let b = &decode(&raw)[0];
+        let outer = child_of(&b.fields[0]).unwrap();
+        assert_eq!(outer.data_offset as usize, at + 18);
+        let FieldValue::Locator { child, child_payload_offset, .. } = &outer.fields[0].value else { panic!() };
+        assert_eq!(*child_payload_offset, outer.data_offset);
+        assert!(child.is_none());
+    }
+
+    /// `depth` objects nested through `_next`, the innermost with none.
+    fn chain(depth: usize) -> Obj {
+        (0..depth).fold(obj("NodeSaveData", vec![]), |next, _| obj("NodeSaveData", vec![("_next", Val::Child(next))]))
+    }
+
+    /// Nesting is followed down to the bound and no further.
+    #[test]
+    fn nesting_is_followed_to_the_bound() {
+        let schema: &[TypeSpec] = &[("NodeSaveData", &[("_next", "NodeSaveData", 4, 8)])];
+        let depth_of = |raw: &[u8]| {
+            let blocks = decode(raw);
+            let mut b = &blocks[0];
+            let mut depth = 0;
+            while let FieldValue::Locator { child: Some(c), .. } = &b.fields[0].value {
+                b = c;
+                depth += 1;
+            }
+            depth
+        };
+        let raw = body(schema, &[chain(MAX_PAYLOAD_NESTING)]);
+        assert_eq!(depth_of(&raw), MAX_PAYLOAD_NESTING);
+        assert_eq!(reencode(&raw).unwrap(), raw);
+        assert_eq!(depth_of(&body(schema, &[chain(MAX_PAYLOAD_NESTING + 1)])), MAX_PAYLOAD_NESTING);
+    }
+
+    /// TOC entries that name an unknown class, an empty range or a range too
+    /// small for a block header are skipped; the others keep their order.
+    #[test]
+    fn toc_entries_without_a_readable_block_are_skipped() {
+        let schema: &[TypeSpec] = &[LEAF];
+        let blocks: Vec<Obj> = (0..5).map(|k| obj("LeafSaveData", vec![("_key", u32v(k))])).collect();
+        let mut raw = body(schema, &blocks);
+        let entry = |i: usize| schema_bytes(schema).len() + 12 + i * 20;
+        raw[entry(0)..entry(0) + 4].copy_from_slice(&50u32.to_le_bytes());
+        raw[entry(1) + 16..entry(1) + 20].copy_from_slice(&0u32.to_le_bytes());
+        raw[entry(2) + 16..entry(2) + 20].copy_from_slice(&6u32.to_le_bytes());
+        raw[entry(3) + 12..entry(3) + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let decoded = decode(&raw);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(u32_of(&decoded[0].fields[0]), 4);
+    }
+
+    /// A mask byte count outside 1..=16 is not believed; the schema's field
+    /// count sizes the mask instead.
+    #[test]
+    fn implausible_mask_byte_count_falls_back_to_the_schema() {
+        let schema: &[TypeSpec] = &[LEAF];
+        for stated in [0u16, 17] {
+            let mut raw = body(schema, &[obj("LeafSaveData", vec![("_key", u32v(9))])]);
+            let at = first_field_at(schema, 1) - 7;
+            raw[at..at + 2].copy_from_slice(&stated.to_le_bytes());
+            let b = &decode(&raw)[0];
+            assert_eq!((b.mask_byte_count, b.mask_bytes.as_slice()), (1, &[1][..]));
+            assert_eq!(u32_of(&b.fields[0]), 9);
+        }
+    }
+
+    /// One element's bytes decode on their own, wrapper included; bytes that
+    /// stop inside the wrapper are an error.
+    #[cfg(feature = "c_abi")]
+    #[test]
+    fn single_element_bytes_decode_from_offset_zero() {
+        let schema: &[TypeSpec] = &[("ItemSaveData", &[("_key", "uint32_t", 0, 4), ("_keys", "uint32_t", 3, 4)])];
+        let parsed = Body::parse(&body(schema, &[obj("ItemSaveData", vec![("_keys", u32s(&[]))])])).unwrap();
+        let mut fields = 12u32.to_le_bytes().to_vec();
+        fields.push(1);
+        let bytes = wrapped(0, class_index(schema, "ItemSaveData") as u16, 1, &payload(&fields));
+        let block = decode_one_list_element_bytes(&bytes, &parsed.schema).unwrap();
+        assert_eq!((block.class_name.as_str(), u32_of(&block.fields[0])), ("ItemSaveData", 12));
+        assert!(block.fields[1].absent_marker);
+        assert_eq!((block.data_offset, block.data_size as usize), (0, bytes.len()));
+        let wrapper = block.locator_wrapper.unwrap();
+        assert_eq!((wrapper.type_index, wrapper.sentinel1, wrapper.payload_offset), (0, u32::MAX, 18));
+
+        let err = decode_one_list_element_bytes(&bytes[..17], &parsed.schema).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

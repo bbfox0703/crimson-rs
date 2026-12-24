@@ -69,10 +69,10 @@ jobs:
         run: cargo clippy --all-targets --lib --features c_abi,python -- -D warnings
 
       # `c_abi` on: every gamedata bridge and the save-editor ABI sit
-      # behind it, so without it only 111 of the 399 tests compile in.
+      # behind it, so without it only 322 of the 1,074 tests compile in.
       # The game-data-dependent tests skip cleanly when the install,
       # the private fixtures and %LOCALAPPDATA% saves aren't present,
-      # so this exercises the synthetic / pure-logic tests. The thread
+      # so this exercises the tests on hand-built input. The thread
       # cap mirrors the local invocation (see CLAUDE.md).
       - name: cargo test --lib --features c_abi
         run: cargo test --lib --features c_abi -- --test-threads=4

@@ -155,3 +155,23 @@ impl BinaryWrite for f32 {
         w.write_all(&self.to_le_bytes())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::binary::codec_check::{check, framed};
+
+    /// Integers are little-endian and signed ones keep their sign; every width
+    /// refuses a buffer that ends inside it.
+    #[test]
+    fn primitives_are_little_endian() {
+        assert_eq!(check::<u8>(&framed(&[0xFE]), &[("row", 1, "u8")]), 254);
+        assert_eq!(check::<i8>(&framed(&[0xFE]), &[("row", 1, "i8")]), -2);
+        assert_eq!(check::<u16>(&framed(&[1, 2]), &[("row", 2, "u16")]), 0x0201);
+        assert_eq!(check::<u32>(&framed(&[1, 2, 3, 0x84]), &[("row", 4, "u32")]), 0x8403_0201);
+        assert_eq!(check::<i32>(&framed(&[0xFD, 0xFF, 0xFF, 0xFF]), &[("row", 4, "i32")]), -3);
+        let wide = framed(&[1, 2, 3, 4, 5, 6, 7, 0x88]);
+        assert_eq!(check::<u64>(&wide, &[("row", 8, "u64")]), 0x8807_0605_0403_0201);
+        assert_eq!(check::<i64>(&framed(&[0xFC, 255, 255, 255, 255, 255, 255, 255]), &[("row", 8, "i64")]), -4);
+        assert_eq!(check::<f32>(&framed(&[0, 0, 0xC0, 0xBF]), &[("row", 4, "f32")]), -1.5);
+    }
+}

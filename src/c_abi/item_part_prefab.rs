@@ -2430,3 +2430,632 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod synthetic_tests {
+    //! The join over hand-built tables and a small character archive: no
+    //! install needed.
+
+    use super::super::part_prefab_dye_slot_info::synthetic_tests::{bad_path, c_path, text};
+    use super::super::part_prefab_dye_slot_info::{
+        crimson_part_prefab_dye_slot_info_free, crimson_part_prefab_dye_slot_info_load_from_bytes,
+    };
+    use super::*;
+    use crate::binary::pamt::{Compression, CryptoType};
+    use crate::binary::paz::PackGroupBuilder;
+    use crate::crypto::checksum::calculate_checksum;
+    use crate::part_prefab_dye_slot_info::test_rows::{rest, slot};
+    use crate::test_synthetic::{lp, row, table_206};
+    use std::ffi::CString;
+    use std::ptr;
+
+    // The meshes with a dye row, in the lower case the row key is taken over.
+    const TOP: &str = "character/test/top.pac";
+    const LEGS: &str = "character/test/legs.pac";
+    const DRESS: &str = "character/test/dress.pac";
+
+    fn key(pac: &str) -> u32 {
+        calculate_checksum(pac.as_bytes())
+    }
+
+    /// The dye rows. `top` and `dress` name dye slot 0 differently, `top`
+    /// leaves number 1 unnamed where `legs` names it, and `dress` has number 2
+    /// on a channel its mask does not enable. The fourth row repeats `top`'s
+    /// sub-mesh name, the last one its key.
+    fn dye_rows() -> (Vec<u8>, Vec<u8>) {
+        let top = slot([0, 1, 0xFF], ["cloth", "", ""], &[0, 1], &[], TOP);
+        let legs = slot([1, 4, 4], ["leather", "metal", "metal"], &[4], &[], LEGS);
+        let dress = slot([0, 2, 0xFF], ["silk", "", ""], &[0], &[], DRESS);
+        let other = "character/test/other.pac";
+        table_206(
+            &[
+                row(key(TOP).into(), "", rest("Mesh_Top", &[top])),
+                row(key(LEGS).into(), "", rest("mesh_legs", &[legs])),
+                row(key(DRESS).into(), "", rest("mesh_dress", &[dress])),
+                row(key(other).into(), "", rest("Mesh_Top", &[slot([7; 3], [""; 3], &[7], &[], other)])),
+                row(key(TOP).into(), "", rest("mesh_late", &[slot([8; 3], [""; 3], &[8], &[], TOP)])),
+            ],
+            2,
+            4,
+        )
+    }
+
+    // stringinfo hashes.
+    const HERO_TOP: u32 = 0x1001;
+    const HERO_DRESS: u32 = 0x1002;
+    const NO_PREFAB: u32 = 0x1003;
+    const MESH_TOP: u32 = 0x1004;
+    const MALE: u32 = 0x2001;
+    const FEMALE: u32 = 0x2002;
+    const BOSS: u32 = 0x2003;
+    const DLC_TOP: u32 = 0x3001;
+    const UNLISTED: u32 = 0x9999;
+
+    /// `[hash][row index][flag 0][len][bytes]` per string.
+    fn strings(entries: &[(u32, &str)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for (i, (hash, s)) in entries.iter().enumerate() {
+            b.extend(hash.to_le_bytes());
+            b.extend((i as u32).to_le_bytes());
+            b.push(0);
+            b.extend(lp(s));
+        }
+        b
+    }
+
+    fn base_strings() -> Vec<u8> {
+        strings(&[
+            (HERO_TOP, "cd_hero_top"),
+            (HERO_DRESS, "cd_hero_dress"),
+            (NO_PREFAB, "cd_no_such_prefab"),
+            (MESH_TOP, "Mesh_Top"),
+            (MALE, "player_1"),
+            (FEMALE, "human_female"),
+            (BOSS, "bosshuman_male"),
+        ])
+    }
+
+    /// One body variant: its prefab names and tribe / genders, as hashes.
+    type Variant<'a> = (&'a [u32], &'a [u32]);
+
+    fn hashes(v: &[u32]) -> Vec<u8> {
+        let mut b = (v.len() as u32).to_le_bytes().to_vec();
+        b.extend(v.iter().flat_map(|h| h.to_le_bytes()));
+        b
+    }
+
+    /// An iteminfo row, zero or empty but for its key and its prefab list.
+    fn item(key: u32, variants: &[Variant]) -> Vec<u8> {
+        let mut b = key.to_le_bytes().to_vec();
+        b.extend([0; 4]); // row index
+        // `is_blocked` through `unk_post_apply_drop_stat_type`: 39 u8, u16, u64.
+        b.extend([0; 39 + 2 + 8]);
+        // `look_detail_mission_info` through `equipable_hash`: 17 u32, 2 u16.
+        b.extend([0; 17 * 4 + 2 * 2]);
+        b.push(18); // `default_sub_item`: none
+        b.extend([0; 8 * 4]); // `discard_offset_y` through `unk_post_max_charged_b`
+        b.extend([0; 3]); // the three display texts, absent
+        b.extend([0; 6 * 4]); // four empty strings, two texture hashes
+        b.extend([0; 3]); // equip slots, tags, use info
+        b.extend([0; 4]); // icons
+        b.extend([0; 13]); // passive skills through reserve slots
+        b.extend([0; 2]); // drop default, enchants
+        b.extend([0; 4]); // prices
+        b.extend([0; 7]); // docking child through inspect action
+        b.push(1); // `unk_pre_cooltime_flag`
+        b.extend([0; 3 * 8]); // cooltime and its two neighbours
+        b.extend([0; 2]); // sharpness, hackable groups
+        b.extend([0; 4]); // item groups
+        b.extend([0; 4]); // patterns, bundles, money, respawn block
+        b.extend([0; 8]); // respawn time
+        b.push(0); // repair data
+        b.extend((variants.len() as u32).to_le_bytes());
+        for (prefabs, tribes) in variants {
+            b.extend([1f32; 3].iter().flat_map(|f| f.to_le_bytes()));
+            b.extend(hashes(prefabs));
+            b.extend([0; 8]); // animations, equip slots
+            b.extend(hashes(tribes));
+            b.extend([0; 4 + 3]);
+        }
+        b.extend([0xFF; 24]); // inventory slots
+        b
+    }
+
+    const ARMOR: u32 = 100;
+    const UNRESOLVED: u32 = 200;
+    const NAMED: u32 = 300;
+
+    fn base_items() -> Vec<u8> {
+        [
+            item(ARMOR, &[(&[HERO_TOP, UNLISTED], &[MALE, BOSS]), (&[HERO_DRESS], &[FEMALE])]),
+            item(UNRESOLVED, &[(&[NO_PREFAB, UNLISTED], &[MALE])]),
+            item(NAMED, &[(&[MESH_TOP, MESH_TOP], &[MALE])]),
+        ]
+        .concat()
+    }
+
+    /// A character archive in a temp folder: `0.pamt` plus its chunk.
+    struct Archive {
+        dir: tempfile::TempDir,
+    }
+
+    impl Archive {
+        /// `(file name, the strings it holds)` per file.
+        fn new(files: &[(&str, &[&str])]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut b =
+                PackGroupBuilder::new(dir.path(), Compression::Lz4, CryptoType::ChaCha20, [2, 14, 97], 1 << 20);
+            for (name, refs) in files {
+                let mut data = b"scene\x01".to_vec();
+                data.extend(refs.iter().flat_map(|s| lp(s)));
+                b.add_file("character/bin__/prefab", name, &data).unwrap();
+            }
+            b.finish().unwrap();
+            Archive { dir }
+        }
+
+        fn base() -> Self {
+            Archive::new(&[
+                // The name and the paths differ in case and separator from the
+                // table's; the last mesh has no dye row.
+                ("CD_Hero_Top.prefab", &["Upperbody", "Character\\Test\\TOP.pac", LEGS, "character/test/none.pac"]),
+                ("cd_hero_dress.prefab", &[DRESS, LEGS, DRESS]),
+                ("cd_no_such_prefab.xml", &[TOP]),
+            ])
+        }
+
+        fn pamt(&self) -> CString {
+            c_path(&self.dir.path().join("0.pamt"))
+        }
+
+        /// Leave the PAMT listing files whose bytes are gone.
+        fn drop_chunk(&self) {
+            std::fs::remove_file(self.dir.path().join("0.paz")).unwrap();
+        }
+    }
+
+    type Handle = *mut CrimsonItemPartPrefabHandle;
+
+    fn load_names(items: &[u8], strings: &[u8]) -> (i32, Handle) {
+        let (b, hd) = dye_rows();
+        let mut h = ptr::dangling_mut();
+        let rc = unsafe {
+            crimson_item_part_prefab_load_from_bytes(
+                items.as_ptr(), items.len(), strings.as_ptr(), strings.len(), b.as_ptr(), b.len(), hd.as_ptr(),
+                hd.len(), &mut h,
+            )
+        };
+        (rc, h)
+    }
+
+    fn load_prefabs(items: &[u8], strings: &[u8], pamt: &CStr) -> (i32, Handle) {
+        let (b, hd) = dye_rows();
+        let mut h = ptr::dangling_mut();
+        let rc = unsafe {
+            crimson_item_part_prefab_load_from_bytes_with_prefab_pamt(
+                items.as_ptr(), items.len(), strings.as_ptr(), strings.len(), b.as_ptr(), b.len(), hd.as_ptr(),
+                hd.len(), pamt.as_ptr(), &mut h,
+            )
+        };
+        (rc, h)
+    }
+
+    fn base_handle() -> Handle {
+        let (rc, h) = load_prefabs(&base_items(), &base_strings(), &Archive::base().pamt_kept());
+        assert_eq!(rc, error::OK);
+        h
+    }
+
+    impl Archive {
+        /// The PAMT path of an archive the test never reads after loading; the
+        /// folder outlives the call.
+        fn pamt_kept(self) -> CString {
+            let p = self.pamt();
+            KEPT.with(|k| k.borrow_mut().push(self));
+            p
+        }
+    }
+
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<Archive>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn num(get: impl Fn(*mut u32) -> i32) -> (i32, u32) {
+        let mut v = u32::MAX;
+        let rc = get(&mut v);
+        (rc, v)
+    }
+
+    fn keys(h: Handle, item: u32) -> Vec<u32> {
+        let (rc, n) = num(|o| unsafe { crimson_item_part_prefab_lookup_count(h, item, o) });
+        assert!(rc == error::OK && n > 0 || rc == error::NOT_FOUND && n == 0);
+        (0..n)
+            .map(|i| {
+                let (rc, k) = num(|o| unsafe { crimson_item_part_prefab_lookup_key_at(h, item, i, o) });
+                assert_eq!(rc, error::OK);
+                k
+            })
+            .collect()
+    }
+
+    fn source(h: Handle, item: u32) -> (i32, u32) {
+        num(|o| unsafe { crimson_item_part_prefab_lookup_source(h, item, o) })
+    }
+
+    fn resolved(h: Handle) -> u32 {
+        let (rc, n) = num(|o| unsafe { crimson_item_part_prefab_resolved_item_count(h, o) });
+        assert_eq!(rc, error::OK);
+        n
+    }
+
+    fn arg(tribe: Option<&str>) -> Option<CString> {
+        tribe.map(|t| CString::new(t).unwrap())
+    }
+
+    fn bits(h: Handle, item: u32, tribe: Option<&str>) -> (i32, u32) {
+        let t = arg(tribe);
+        let t = t.as_ref().map_or(ptr::null(), |t| t.as_ptr());
+        num(|o| unsafe { crimson_item_part_prefab_lookup_dye_slot_bits(h, item, t, o) })
+    }
+
+    fn channel_bits(h: Handle, item: u32, tribe: Option<&str>) -> (i32, u32) {
+        let t = arg(tribe);
+        let t = t.as_ref().map_or(ptr::null(), |t| t.as_ptr());
+        num(|o| unsafe { crimson_item_part_prefab_lookup_channel_dye_slot_bits(h, item, t, o) })
+    }
+
+    fn material(h: Handle, item: u32, tribe: Option<&str>, no: u8) -> Result<String, i32> {
+        let t = arg(tribe);
+        let t = t.as_ref().map_or(ptr::null(), |t| t.as_ptr());
+        text(|b, n, r| unsafe { crimson_item_part_prefab_lookup_dye_slot_material(h, item, t, no, b, n, r) })
+    }
+
+    #[test]
+    fn the_prefab_join_follows_an_item_to_its_mesh_rows() {
+        let h = base_handle();
+        // Male: top, legs. Female: dress, legs. In that order, once each.
+        assert_eq!(keys(h, ARMOR), [key(TOP), key(LEGS), key(DRESS)]);
+        // An `.xml` of the right name is not a prefab, and `mesh_top` is a
+        // sub-mesh name.
+        assert!(keys(h, UNRESOLVED).is_empty());
+        assert!(keys(h, NAMED).is_empty());
+        assert_eq!(resolved(h), 1);
+        unsafe {
+            assert_eq!(num(|o| crimson_item_part_prefab_lookup_key_at(h, ARMOR, 3, o)), (error::OUT_OF_RANGE, 0));
+            assert_eq!(num(|o| crimson_item_part_prefab_lookup_key_at(h, NAMED, 0, o)), (error::NOT_FOUND, 0));
+            let name =
+                |i, n| text(|b, l, r| crimson_item_part_prefab_lookup_prefab_name_at(h, i, n, b, l, r));
+            assert_eq!([name(ARMOR, 0), name(ARMOR, 2)], [Ok("Mesh_Top".into()), Ok("mesh_dress".into())]);
+            assert_eq!(name(ARMOR, 3), Err(error::OUT_OF_RANGE));
+            assert_eq!(name(NAMED, 0), Err(error::NOT_FOUND));
+            crimson_item_part_prefab_free(h);
+        }
+    }
+
+    #[test]
+    fn dye_lookups_union_the_variants_the_tribe_selects() {
+        let h = base_handle();
+        let (male, female) = (Some("player_1"), Some("human_female"));
+        // top enables 0 and 1, legs 4, dress 0.
+        assert_eq!(bits(h, ARMOR, None), (error::OK, 0b1_0011));
+        assert_eq!(bits(h, ARMOR, male), (error::OK, 0b1_0011));
+        assert_eq!(bits(h, ARMOR, Some("bosshuman_male")), (error::OK, 0b1_0011), "a variant worn by two");
+        assert_eq!(bits(h, ARMOR, female), (error::OK, 0b1_0001));
+        assert_eq!(bits(h, ARMOR, Some("player")), (error::NOT_FOUND, 0));
+        assert_eq!(bits(h, UNRESOLVED, None), (error::NOT_FOUND, 0));
+        // Channels: top 0 1, legs 1 4, dress 0 2.
+        assert_eq!(channel_bits(h, ARMOR, None), (error::OK, 0b1_0111));
+        assert_eq!(channel_bits(h, ARMOR, male), (error::OK, 0b1_0011));
+        assert_eq!(channel_bits(h, ARMOR, Some("player")), (error::NOT_FOUND, 0));
+
+        assert_eq!(material(h, ARMOR, None, 0).as_deref(), Ok("cloth"));
+        assert_eq!(material(h, ARMOR, female, 0).as_deref(), Ok("silk"));
+        assert_eq!(material(h, ARMOR, None, 1).as_deref(), Ok("leather"), "unnamed on top, named on legs");
+        assert_eq!(material(h, ARMOR, None, 2).as_deref(), Ok(""));
+        assert_eq!(material(h, ARMOR, male, 2), Err(error::OUT_OF_RANGE));
+        assert_eq!(material(h, ARMOR, Some("player"), 0), Err(error::NOT_FOUND));
+
+        let bad = bad_path();
+        unsafe {
+            assert_eq!(
+                num(|o| crimson_item_part_prefab_lookup_dye_slot_bits(h, ARMOR, bad.as_ptr(), o)),
+                (error::INVALID_PATH, 0)
+            );
+            assert_eq!(
+                num(|o| crimson_item_part_prefab_lookup_channel_dye_slot_bits(h, ARMOR, bad.as_ptr(), o)),
+                (error::INVALID_PATH, 0)
+            );
+            assert_eq!(
+                text(|b, n, r| crimson_item_part_prefab_lookup_dye_slot_material(h, ARMOR, bad.as_ptr(), 0, b, n, r)),
+                Err(error::INVALID_PATH)
+            );
+            crimson_item_part_prefab_free(h);
+        }
+    }
+
+    /// The name join matches a row's first sub-mesh name; the first of two
+    /// rows sharing one wins.
+    #[test]
+    fn the_name_join_matches_sub_mesh_names() {
+        let (rc, h) = load_names(&base_items(), &base_strings());
+        assert_eq!(rc, error::OK);
+        assert_eq!(keys(h, NAMED), [key(TOP)]);
+        assert!(keys(h, ARMOR).is_empty());
+        assert_eq!(resolved(h), 1);
+
+        // Such a handle has no archive to extend, so a merge ignores the path.
+        let dlc = item(400, &[(&[MESH_TOP], &[MALE])]);
+        let nowhere = CString::new("no/such/0.pamt").unwrap();
+        let merged = num(|o| unsafe {
+            crimson_item_part_prefab_merge_dlc_from_bytes(
+                h, dlc.as_ptr(), dlc.len(), ptr::null(), 0, nowhere.as_ptr(), o,
+            )
+        });
+        assert_eq!(merged, (error::OK, 1));
+        assert_eq!((keys(h, 400), source(h, 400)), (vec![key(TOP)], (error::OK, 1)));
+        unsafe { crimson_item_part_prefab_free(h) };
+    }
+
+    #[test]
+    fn loads_that_cannot_finish_say_why() {
+        let (items, strs) = (base_items(), base_strings());
+        let base = Archive::base();
+        let null = ptr::null_mut();
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(load_names(&items[..items.len() - 1], &strs), (error::BODY_PARSE, null));
+        assert_eq!(load_names(&items, &strs[..strs.len() - 1]), (error::BODY_PARSE, null));
+        assert_eq!(load_prefabs(&items[..items.len() - 1], &strs, &base.pamt()), (error::BODY_PARSE, null));
+
+        assert_eq!(load_prefabs(&items, &strs, &bad_path()), (error::INVALID_PATH, null));
+        assert_eq!(load_prefabs(&items, &strs, &c_path(&dir.path().join("none"))), (error::IO, null));
+        let junk = dir.path().join("0.pamt");
+        std::fs::write(&junk, [7u8; 64]).unwrap();
+        assert_eq!(load_prefabs(&items, &strs, &c_path(&junk)), (error::BODY_PARSE, null));
+        let no_prefabs = Archive::new(&[("a.xml", &[TOP])]);
+        assert_eq!(load_prefabs(&items, &strs, &no_prefabs.pamt()), (error::NOT_FOUND, null));
+
+        // A prefab the archive lists but cannot give fails the load; it does
+        // not read as an item without rows.
+        base.drop_chunk();
+        let (rc, h) = load_prefabs(&items, &strs, &base.pamt());
+        assert_eq!(rc, error::BODY_PARSE);
+        assert!(h.is_null());
+    }
+
+    #[test]
+    fn empty_item_tables_resolve_nothing() {
+        let (rc, h) = load_prefabs(&[], &[], &Archive::base().pamt_kept());
+        assert_eq!((rc, resolved(h)), (error::OK, 0));
+        assert!(keys(h, ARMOR).is_empty());
+        unsafe { crimson_item_part_prefab_free(h) };
+    }
+
+    #[test]
+    fn a_dlc_merge_adds_items_and_prefers_the_dlc_prefabs() {
+        let h = base_handle();
+        // The DLC has its own `cd_hero_top`, without the top mesh.
+        let dlc = Archive::new(&[("cd_dlc_top.prefab", &[TOP]), ("cd_hero_top.prefab", &[LEGS])]);
+        let dlc_strings = strings(&[(DLC_TOP, "cd_dlc_top"), (HERO_DRESS, "cd_dlc_top")]);
+        let merge = |items: &[u8], strs: &[u8], pamt: Option<&CStr>| {
+            num(|o| unsafe {
+                crimson_item_part_prefab_merge_dlc_from_bytes(
+                    h, items.as_ptr(), items.len(), strs.as_ptr(), strs.len(),
+                    pamt.map_or(ptr::null(), CStr::as_ptr), o,
+                )
+            })
+        };
+        let items = [
+            item(ARMOR, &[(&[DLC_TOP], &[MALE])]),
+            item(400, &[(&[DLC_TOP], &[MALE])]),
+            item(500, &[(&[HERO_DRESS], &[FEMALE])]),
+            item(600, &[(&[HERO_TOP], &[MALE])]),
+            item(700, &[(&[NO_PREFAB], &[MALE])]),
+        ]
+        .concat();
+        assert_eq!(merge(&items, &dlc_strings, Some(&dlc.pamt())), (error::OK, 3));
+        assert_eq!(resolved(h), 4);
+        // The base item keeps its base join.
+        assert_eq!((keys(h, ARMOR), source(h, ARMOR)), (vec![key(TOP), key(LEGS), key(DRESS)], (error::OK, 0)));
+        assert_eq!((keys(h, 400), source(h, 400)), (vec![key(TOP)], (error::OK, 1)));
+        // A base prefab, through the string the base table gave the hash.
+        assert_eq!(keys(h, 500), [key(DRESS), key(LEGS)]);
+        assert_eq!(keys(h, 600), [key(LEGS)]);
+        assert_eq!(source(h, 700), (error::NOT_FOUND, 0));
+
+        // A second DLC still reaches the first one's strings and prefabs.
+        assert_eq!(merge(&item(800, &[(&[DLC_TOP], &[MALE])]), &[], None), (error::OK, 1));
+        assert_eq!((keys(h, 800), source(h, 800)), (vec![key(TOP)], (error::OK, 2)));
+        // For a prefab both archives have, the DLC's still comes first.
+        assert_eq!(merge(&item(900, &[(&[HERO_TOP], &[MALE])]), &[], None), (error::OK, 1));
+        assert_eq!(keys(h, 900), [key(LEGS)]);
+        unsafe { crimson_item_part_prefab_free(h) };
+    }
+
+    #[test]
+    fn a_failed_dlc_merge_changes_nothing() {
+        let h = base_handle();
+        let new_item = item(400, &[(&[HERO_TOP], &[MALE])]);
+        let merge = |items: &[u8], strs: &[u8], pamt: Option<&CStr>| {
+            num(|o| unsafe {
+                crimson_item_part_prefab_merge_dlc_from_bytes(
+                    h, items.as_ptr(), items.len(), strs.as_ptr(), strs.len(),
+                    pamt.map_or(ptr::null(), CStr::as_ptr), o,
+                )
+            })
+        };
+        let missing = CString::new("no/such/0.pamt").unwrap();
+        assert_eq!(merge(&new_item, &[], Some(&missing)), (error::IO, 0));
+        let half = [&new_item[..], &new_item[..50]].concat();
+        assert_eq!(merge(&half, &[], None), (error::BODY_PARSE, 0));
+        assert_eq!(merge(&new_item, &[1, 2, 3], None), (error::BODY_PARSE, 0));
+        // The DLC lists `cd_hero_top` but cannot give it: the base prefab of
+        // that name must not stand in.
+        let broken = Archive::new(&[("cd_hero_top.prefab", &[LEGS])]);
+        broken.drop_chunk();
+        let (rc, added) = merge(&new_item, &[], Some(&broken.pamt()));
+        assert_eq!(rc, error::BODY_PARSE);
+        assert_eq!(added, 0);
+
+        assert_eq!(resolved(h), 1);
+        assert_eq!(source(h, 400), (error::NOT_FOUND, 0));
+        // The next merge that works is DLC 1.
+        assert_eq!(merge(&new_item, &[], None), (error::OK, 1));
+        assert_eq!((keys(h, 400), source(h, 400)), (vec![key(TOP), key(LEGS)], (error::OK, 1)));
+        unsafe { crimson_item_part_prefab_free(h) };
+    }
+
+    #[test]
+    fn dye_slot_count_is_the_number_of_offered_dye_slots() {
+        let h = base_handle();
+        let slot_info = |(b, hd): (Vec<u8>, Vec<u8>)| {
+            let mut s = ptr::null_mut();
+            let rc = unsafe {
+                crimson_part_prefab_dye_slot_info_load_from_bytes(b.as_ptr(), b.len(), hd.as_ptr(), hd.len(), &mut s)
+            };
+            assert_eq!(rc, error::OK);
+            s
+        };
+        let (full, empty) = (slot_info(dye_rows()), slot_info((Vec::new(), Vec::new())));
+        let count = |s, item| {
+            let (mut n, mut src) = (u32::MAX, u32::MAX);
+            let rc = unsafe { crimson_item_part_prefab_resolve_dye_slot_count(h, s, item, &mut n, &mut src) };
+            (rc, n, src)
+        };
+        // Dye slots 0, 1 and 4, over three meshes of one sub-mesh each.
+        assert_eq!(count(full, ARMOR), (error::OK, 3, resolve_dye_slot_count_source::DIRECT));
+        assert_eq!(
+            count(full, UNRESOLVED),
+            (error::OK, 0, resolve_dye_slot_count_source::NOT_RESOLVED_NO_PARTPREFAB)
+        );
+        assert_eq!(count(empty, ARMOR), (error::OK, 0, resolve_dye_slot_count_source::NOT_RESOLVED_NO_SLOT_INFO));
+        let (mut n, mut src) = (0, 0);
+        for null_at in 0..4 {
+            let p = |i, live: *mut u32| if i == null_at { ptr::null_mut() } else { live };
+            let ipp = if null_at == 0 { ptr::null() } else { h.cast_const() };
+            let slots = if null_at == 1 { ptr::null() } else { full.cast_const() };
+            let rc = unsafe {
+                crimson_item_part_prefab_resolve_dye_slot_count(ipp, slots, ARMOR, p(2, &mut n), p(3, &mut src))
+            };
+            assert_eq!(rc, error::NULL_ARG, "argument {null_at}");
+        }
+        unsafe {
+            crimson_part_prefab_dye_slot_info_free(full);
+            crimson_part_prefab_dye_slot_info_free(empty);
+            crimson_item_part_prefab_free(h);
+        }
+    }
+
+    #[test]
+    fn load_from_file_reads_the_four_tables_and_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (body, header) = dye_rows();
+        let tables = [base_items(), base_strings(), body, header];
+        let paths: Vec<CString> = tables
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let p = dir.path().join(format!("table{i}"));
+                std::fs::write(&p, t).unwrap();
+                c_path(&p)
+            })
+            .collect();
+        let archive = Archive::base();
+        // Table `swap.0` replaced by another path.
+        let load = |swap: Option<(usize, &CString)>, pamt: Option<&CStr>| {
+            let p: Vec<*const c_char> = (0..4)
+                .map(|i| match swap {
+                    Some((at, other)) if at == i => other.as_ptr(),
+                    _ => paths[i].as_ptr(),
+                })
+                .collect();
+            let mut h: Handle = ptr::dangling_mut();
+            let rc = unsafe {
+                match pamt {
+                    None => crimson_item_part_prefab_load_from_file(p[0], p[1], p[2], p[3], &mut h),
+                    Some(a) => crimson_item_part_prefab_load_from_file_with_prefab_pamt(
+                        p[0], p[1], p[2], p[3], a.as_ptr(), &mut h,
+                    ),
+                }
+            };
+            (rc, h)
+        };
+        let pamt = archive.pamt();
+        let (rc, by_name) = load(None, None);
+        assert_eq!((rc, keys(by_name, NAMED)), (error::OK, vec![key(TOP)]));
+        let (rc, by_prefab) = load(None, Some(&pamt));
+        assert_eq!((rc, keys(by_prefab, ARMOR)), (error::OK, vec![key(TOP), key(LEGS), key(DRESS)]));
+        unsafe {
+            crimson_item_part_prefab_free(by_name);
+            crimson_item_part_prefab_free(by_prefab);
+        }
+
+        let null = ptr::null_mut();
+        let (bad, missing) = (bad_path(), c_path(&dir.path().join("none")));
+        let junk = dir.path().join("junk");
+        std::fs::write(&junk, [0xFFu8; 64]).unwrap();
+        let junk = c_path(&junk);
+        for pamt in [None, Some(pamt.as_c_str())] {
+            assert_eq!(load(Some((3, &bad)), pamt), (error::INVALID_PATH, null));
+            assert_eq!(load(Some((1, &missing)), pamt), (error::IO, null));
+            assert_eq!(load(Some((0, &junk)), pamt), (error::BODY_PARSE, null));
+        }
+        assert_eq!(load(None, Some(&missing)), (error::IO, null));
+    }
+
+    #[test]
+    fn every_entry_point_refuses_null_pointers() {
+        let live = base_handle();
+        let (mut w, mut need) = (0u32, 0usize);
+        let mut out: Handle = ptr::null_mut();
+        let nb = ptr::null_mut::<u8>();
+        let x = CString::new("x").unwrap();
+        let x = x.as_ptr();
+        unsafe {
+            for (h, w) in [(ptr::null(), &raw mut w), (live.cast_const(), ptr::null_mut())] {
+                let codes = [
+                    crimson_item_part_prefab_resolved_item_count(h, w),
+                    crimson_item_part_prefab_lookup_count(h, ARMOR, w),
+                    crimson_item_part_prefab_lookup_key_at(h, ARMOR, 0, w),
+                    crimson_item_part_prefab_lookup_source(h, ARMOR, w),
+                    crimson_item_part_prefab_lookup_dye_slot_bits(h, ARMOR, ptr::null(), w),
+                    crimson_item_part_prefab_lookup_channel_dye_slot_bits(h, ARMOR, ptr::null(), w),
+                ];
+                assert_eq!(codes, [error::NULL_ARG; 6]);
+            }
+            // No handle, no `required`, a length without a buffer.
+            for (h, len, r) in
+                [(ptr::null(), 0, &raw mut need), (live.cast_const(), 0, ptr::null_mut()), (live, 8, &raw mut need)]
+            {
+                assert_eq!(crimson_item_part_prefab_lookup_prefab_name_at(h, ARMOR, 0, nb, len, r), error::NULL_ARG);
+                assert_eq!(
+                    crimson_item_part_prefab_lookup_dye_slot_material(h, ARMOR, ptr::null(), 0, nb, len, r),
+                    error::NULL_ARG
+                );
+            }
+            // Each of the four table paths, then the handle.
+            for null_at in 0..5 {
+                let p = [0, 1, 2, 3].map(|i| if i == null_at { ptr::null() } else { x });
+                let o = if null_at == 4 { ptr::null_mut() } else { &raw mut out };
+                assert_eq!(crimson_item_part_prefab_load_from_file(p[0], p[1], p[2], p[3], o), error::NULL_ARG);
+                assert_eq!(
+                    crimson_item_part_prefab_load_from_file_with_prefab_pamt(p[0], p[1], p[2], p[3], x, o),
+                    error::NULL_ARG
+                );
+            }
+            // Each of the four tables: a length without a pointer.
+            for null_at in 0..4 {
+                let n = [0, 1, 2, 3].map(|i| usize::from(i == null_at));
+                let p = ptr::null::<u8>();
+                assert_eq!(
+                    crimson_item_part_prefab_load_from_bytes_with_prefab_pamt(
+                        p, n[0], p, n[1], p, n[2], p, n[3], x, &mut out,
+                    ),
+                    error::NULL_ARG
+                );
+            }
+            crimson_item_part_prefab_free(live);
+            crimson_item_part_prefab_free(ptr::null_mut());
+        }
+    }
+}
