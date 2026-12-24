@@ -231,6 +231,16 @@ fn pac_keys(paths: &[String], rows: &HashMap<u32, PartPrefabDyeSlotInfoEntry>) -
         .collect()
 }
 
+/// The dye slot table's rows. A table that lists rows and gives none is an
+/// error ([`super::check_rows`]): joined with it, every item would read as
+/// having no dye slots.
+fn dye_rows(pabgb: &[u8], pabgh: &[u8]) -> io::Result<Vec<PartPrefabDyeSlotInfoEntry>> {
+    let rows = crate::part_prefab_dye_slot_info::parse_part_prefab_dye_slot_info_lossy(pabgb, pabgh);
+    super::check_rows(pabgb, Some(pabgh), rows.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "partprefabdyeslotinfo does not parse"))?;
+    Ok(rows)
+}
+
 /// Add a stringinfo body's entries to `strings`; an existing hash keeps
 /// its value (`stringinfo.dlc_01` agrees with the base on the hashes they
 /// share).
@@ -295,10 +305,7 @@ impl CrimsonItemPartPrefabHandle {
         partprefab_pabgb: &[u8],
         partprefab_pabgh: &[u8],
     ) -> io::Result<Self> {
-        let rows = crate::part_prefab_dye_slot_info::parse_part_prefab_dye_slot_info_lossy(
-            partprefab_pabgb,
-            partprefab_pabgh,
-        );
+        let rows = dye_rows(partprefab_pabgb, partprefab_pabgh)?;
         let mut key_by_name: HashMap<String, u32> = HashMap::with_capacity(rows.len());
         for e in &rows {
             // First occurrence wins on a name collision.
@@ -316,10 +323,7 @@ impl CrimsonItemPartPrefabHandle {
         partprefab_pabgh: &[u8],
         prefabs: PrefabArchive,
     ) -> io::Result<Self> {
-        let rows = crate::part_prefab_dye_slot_info::parse_part_prefab_dye_slot_info_lossy(
-            partprefab_pabgb,
-            partprefab_pabgh,
-        );
+        let rows = dye_rows(partprefab_pabgb, partprefab_pabgh)?;
         Self::build(iteminfo_pabgb, stringinfo_pabgb, rows, Resolver::Prefabs(vec![prefabs]))
     }
 
@@ -492,7 +496,7 @@ impl CrimsonItemPartPrefabHandle {
 
 /// Parse the three required tables from disk (the name join;
 /// prefer [`crimson_item_part_prefab_load_from_file_with_prefab_pamt`],
-/// see the module docs).
+/// see the module docs). `BODY_PARSE` when a table does not parse.
 ///
 /// # Safety
 /// All four path arguments must be NUL-terminated UTF-8 strings.
@@ -544,7 +548,8 @@ pub unsafe extern "C" fn crimson_item_part_prefab_load_from_file(
     .unwrap_or(error::PANIC)
 }
 
-/// Parse the three required tables from in-memory bytes.
+/// Parse the three required tables from in-memory bytes. `BODY_PARSE` when a
+/// table does not parse.
 ///
 /// # Safety
 /// Each of the four `*_bytes` pointers must point to `*_len` readable
@@ -2821,6 +2826,53 @@ mod synthetic_tests {
         let (rc, h) = load_prefabs(&items, &strs, &base.pamt());
         assert_eq!(rc, error::BODY_PARSE);
         assert!(h.is_null());
+    }
+
+    /// A dye slot table that lists rows of which none reads, or that its header
+    /// does not match, fails all four loaders: with no rows to join, every
+    /// item would read as having no dye slots.
+    #[test]
+    fn a_dye_slot_table_that_does_not_read_fails_the_load() {
+        let (good_body, good_header) = dye_rows();
+        // The byte after a row's head is always 0; here it is not.
+        let mut moved = rest("Mesh_Top", &[slot([0; 3], [""; 3], &[0], &[], TOP)]);
+        moved[0] = 1;
+        let drifted = table_206(&[row(key(TOP).into(), "", moved)], 2, 4);
+        let cases = [
+            ("no row reads", drifted),
+            ("truncated header", (good_body.clone(), good_header[..good_header.len() - 1].to_vec())),
+            ("body without a header", (good_body, Vec::new())),
+            ("header without a body", (Vec::new(), good_header)),
+        ];
+        let (items, strs) = (base_items(), base_strings());
+        let archive = Archive::base();
+        let pamt = archive.pamt();
+        let dir = tempfile::tempdir().unwrap();
+        for (what, (body, header)) in &cases {
+            let paths = [&items, &strs, body, header].map(|t| {
+                let p = dir.path().join(format!("t{}", t.as_ptr() as usize));
+                std::fs::write(&p, t).unwrap();
+                c_path(&p)
+            });
+            let p = paths.each_ref().map(|p| p.as_ptr());
+            let (i, il, s, sl) = (items.as_ptr(), items.len(), strs.as_ptr(), strs.len());
+            let (b, bl, hd, hl) = (body.as_ptr(), body.len(), header.as_ptr(), header.len());
+            let mut h = [ptr::dangling_mut(); 4];
+            let codes = unsafe {
+                [
+                    crimson_item_part_prefab_load_from_bytes(i, il, s, sl, b, bl, hd, hl, &mut h[0]),
+                    crimson_item_part_prefab_load_from_bytes_with_prefab_pamt(
+                        i, il, s, sl, b, bl, hd, hl, pamt.as_ptr(), &mut h[1],
+                    ),
+                    crimson_item_part_prefab_load_from_file(p[0], p[1], p[2], p[3], &mut h[2]),
+                    crimson_item_part_prefab_load_from_file_with_prefab_pamt(
+                        p[0], p[1], p[2], p[3], pamt.as_ptr(), &mut h[3],
+                    ),
+                ]
+            };
+            assert_eq!(codes, [error::BODY_PARSE; 4], "{what}");
+            assert_eq!(h, [ptr::null_mut(); 4], "{what}");
+        }
     }
 
     #[test]

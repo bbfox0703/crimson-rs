@@ -294,14 +294,13 @@ fn parse_row_after_key(body: &[u8], after_key_off: usize) -> Option<RowBody> {
     let (starts, walked) = record_starts(body, data_off, trailer, color_count)?;
     // Stored order: [B, G, R, A, ...]. Swap to logical (R, G, B, A).
     let palette = starts.iter().map(|&o| [body[o + 2], body[o + 1], body[o], body[o + 3]]).collect();
-    let stride = if walked || starts.len() < 2 { 0 } else { starts[1] - starts[0] };
     let u32_at = |o: usize| body.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let conditions = starts
         .iter()
         .map(|&o| match (walked, body.get(o + 4)) {
             (true, Some(0)) => PaletteCondition::None,
             (true, Some(1)) => u32_at(o + 9).map_or(PaletteCondition::Unknown, PaletteCondition::Knowledge),
-            (false, _) if stride == 8 => u32_at(o + 4).map_or(PaletteCondition::Unknown, PaletteCondition::ConditionInfoKey),
+            (false, _) => u32_at(o + 4).map_or(PaletteCondition::Unknown, PaletteCondition::ConditionInfoKey),
             _ => PaletteCondition::Unknown,
         })
         .collect();
@@ -745,6 +744,19 @@ mod synthetic_tests {
             assert_eq!(e.display_name_paloc_key, None, "{what}");
         }
         assert_eq!(parse(rest(7, &vec![color(RED, None); 1024], "789")).palette.len(), 1024);
+    }
+
+    /// Pre-2.06 records hold a condition key each, however many there are.
+    #[test]
+    fn legacy_records_keep_their_condition_keys() {
+        let old = |[r, g, b, a]: [u8; 4]| [&[b, g, r, a][..], &1_008_623u32.to_le_bytes()].concat();
+        for colors in [vec![RED], vec![RED, TEAL]] {
+            let records: Vec<_> = colors.iter().map(|&c| old(c)).collect();
+            let (body, header) = table_legacy(&[row(7, "Test_Group", rest(7, &records, "789"))], 2, 4);
+            let got = parse_dye_color_group_info_lossy(&body, &header);
+            assert_eq!(got[0].palette, colors);
+            assert_eq!(got[0].conditions, vec![PaletteCondition::ConditionInfoKey(1_008_623); colors.len()]);
+        }
     }
 
     /// The trailer string is a decimal PALOC key; anything else is no key.

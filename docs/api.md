@@ -175,6 +175,10 @@ builder.add_file_from_path("textures", "icon.dds", "/path/to/icon.dds")
 pamt_bytes = builder.finish()  # writes .paz chunks + 0.pamt, returns PAMT bytes
 ```
 
+Adding a file raises when the PAMT cannot store its path: a directory segment over
+255 bytes (counting the `/` before it), a file name over 255 bytes, a directory path over
+4,096 bytes, or a NUL character.
+
 ---
 
 ## Compression
@@ -306,7 +310,7 @@ for entry in skills["entries"]:
                 print(buff["body"]["type_id"])
 ```
 
-The `BuffData` subclass tail size depends on `type_id` (0..119) and is **not statically known** — the loader brute-forces sizes 0..500 per unique `type_id` and caches the discovery. For some entries (547/1924 in 1.03, ~190/1963 in 1.04, ~14% from 2.04 on: 308 of 2,163 in 2.06) the probe cannot resolve, and the raw bytes are preserved in `buff_raw_fallback` for byte-identical roundtrip via `serialize_skillinfo`.
+The `BuffData` subclass tail size depends on `type_id` (0..119) and is **not statically known** — the loader brute-forces sizes 0..500 per unique `type_id`, from the entries with a single buff first, and caches the discovery. Some types have a tail of varying length (type 45 can hold a string), so for some entries (49 of 2,164 in the 2.07.03 base table, 50 of 1,706 in `dlc_01`) the probe cannot resolve, and the raw bytes are preserved in `buff_raw_fallback` for byte-identical roundtrip via `serialize_skillinfo`.
 
 **Raises:** `ValueError` on parse errors (truncated input, malformed index).
 

@@ -117,26 +117,6 @@ pub fn parse_palette_pabgh(pabgh: &[u8]) -> Option<Vec<PaletteIndexEntry>> {
     Some(out)
 }
 
-/// Compute `(start, end)` body ranges for each palette row, given
-/// the index. End-of-row is taken from the *next-by-offset* row's
-/// offset (or the PABGB length for the last row on disk).
-fn palette_entry_ranges(
-    entries: &[PaletteIndexEntry],
-    pabgb_len: usize,
-) -> Vec<(usize, usize)> {
-    let mut by_offset: Vec<usize> = (0..entries.len()).collect();
-    by_offset.sort_by_key(|&i| entries[i].offset);
-    let mut ends = vec![pabgb_len; entries.len()];
-    for win in by_offset.windows(2) {
-        ends[win[0]] = entries[win[1]].offset as usize;
-    }
-    entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.offset as usize, ends[i]))
-        .collect()
-}
-
 /// Read a `[u32 len][len bytes]` CString from `data` starting at
 /// `*cursor`, advancing the cursor past the consumed bytes. Returns
 /// `None` if the buffer is too short.
@@ -230,7 +210,8 @@ pub fn parse_part_prefab_dye_texture_pallete_info_lossy(
     let Some(index) = parse_palette_pabgh(pabgh) else {
         return Vec::new();
     };
-    let ranges = palette_entry_ranges(&index, pabgb.len());
+    let offsets: Vec<u32> = index.iter().map(|e| e.offset).collect();
+    let ranges = crate::skill_info::offset_ranges(&offsets, pabgb.len());
     let mut out = Vec::with_capacity(index.len());
     for (entry, (start, end)) in index.iter().zip(ranges.iter()) {
         let Some(body) = pabgb.get(*start..*end) else {

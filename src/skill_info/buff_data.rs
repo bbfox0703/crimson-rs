@@ -1,7 +1,7 @@
 //! `BuffData` common-base parser + per-entry subclass-tail probing.
 //!
-//! Each `BuffData` starts with a `u8 flag`. `flag != 0` is a "null entry"
-//! (no payload follows). `flag == 0` is followed by a fixed-shape common
+//! Each `BuffData` starts with a `u8 flag`. `flag == 1` is a "null entry"
+//! (no payload follows); no larger value is known. `flag == 0` is followed by a fixed-shape common
 //! base (~40 fields), then a *variable-length* subclass tail keyed off
 //! `type_id` (the first byte of the common base).
 //!

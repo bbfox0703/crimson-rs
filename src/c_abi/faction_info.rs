@@ -36,7 +36,7 @@ use std::os::raw::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::paloc::CrimsonPalocHandle;
-use super::{EntrySources, error, write_str_to_buf};
+use super::{Absorbed, EntrySources, error, write_str_to_buf};
 use crate::faction_info::{FACTION_GROUP_PALOC_LO, parse_faction_info_lossy};
 
 /// Opaque handle over a parsed `faction` table.
@@ -61,19 +61,21 @@ impl CrimsonFactionInfoHandle {
         h
     }
 
-    /// Add the rows whose key is new (first wins); returns how many.
-    fn absorb(&mut self, pabgb: &[u8], pabgh: &[u8], source: u8) -> u32 {
-        let mut added = 0;
-        for e in parse_faction_info_lossy(pabgb, pabgh) {
+    /// Add the rows whose key is new (first wins); returns how many rows there were
+    /// and how many it added.
+    fn absorb(&mut self, pabgb: &[u8], pabgh: &[u8], source: u8) -> Absorbed {
+        let raw = parse_faction_info_lossy(pabgb, pabgh);
+        let mut out = Absorbed { read: raw.len(), added: 0 };
+        for e in raw {
             if let std::collections::hash_map::Entry::Vacant(v) = self.by_key.entry(e.key) {
                 v.insert(e.name.clone());
                 self.groups.insert(e.key, (e.group_key, e.relation_group_key));
                 self.entries.push((e.key, e.name));
                 self.sources.push(source);
-                added += 1;
+                out.added += 1;
             }
         }
-        added
+        out
     }
 }
 
@@ -252,6 +254,8 @@ pub unsafe extern "C" fn crimson_faction_info_get_entry(
 /// handle. Adds only the rows whose key the handle lacks, after the existing
 /// entries; a shared key keeps the base row (on 2.06 base and `dlc_01` agree
 /// on every field this bridge exposes). `*out_added` = rows added.
+/// `BODY_PARSE`, with the handle unchanged, when the header does not match the
+/// body or lists rows of which none reads.
 ///
 /// **Optional.** Without the DLC installed (Steam installs `dlc/dlc_01` only
 /// for owners) skip this call: every function works on the base rows alone.

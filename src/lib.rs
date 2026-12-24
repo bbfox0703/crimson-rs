@@ -328,10 +328,10 @@ mod tests {
         // The raw fallback keeps an entry's bytes but drops its buff fields,
         // so a schema drift inside `BuffData` still round-trips and every
         // other test stays green. A parser that matches the patch leaves
-        // about 14% of entries on the fallback; fail past 20%.
+        // 2 to 3% of the entries on the fallback; fail past 5%.
         assert!(
-            fallback * 5 <= total,
-            "skill raw fallback on {fallback} of {total} entries (over 20%): BuffData drift?"
+            fallback * 20 <= total,
+            "skill raw fallback on {fallback} of {total} entries (over 5%): BuffData drift?"
         );
     }
 
@@ -420,7 +420,7 @@ mod tests {
                 continue;
             };
             let (fallback, total) = run_skill_roundtrip(version, &pabgh, &pabgb);
-            assert!(fallback * 5 <= total, "skill {version}: raw fallback on {fallback} of {total} entries");
+            assert!(fallback * 20 <= total, "skill {version}: raw fallback on {fallback} of {total} entries");
         }
     }
 

@@ -21,8 +21,8 @@ const PACK_ENTRY_BASE_KEY: [u8; 32] = [
 /// the XOR of the 3 encrypt_info bytes.
 ///
 /// Errors when the 32-bit block counter, which starts at the filename's hash,
-/// would pass 2^32 inside `data`: the cipher would panic there, and how the
-/// game handles that boundary is not known.
+/// would pass 2^32 inside `data`: how the game handles that boundary is not
+/// known.
 pub fn decrypt_pack_entry(data: &[u8], group_encrypt_info: &[u8; 3], entry_path: &str) -> io::Result<Vec<u8>> {
     let filename = entry_path.rsplit('/').next().unwrap_or(entry_path);
     let counter = checksum::calculate_checksum(filename.as_bytes());
@@ -49,13 +49,16 @@ pub fn decrypt_pack_entry(data: &[u8], group_encrypt_info: &[u8; 3], entry_path:
     // Seek to the initial counter position (each block is 64 bytes)
     cipher.seek(initial_counter as u64 * 64);
 
+    if u64::from(initial_counter) + (data.len() as u64).div_ceil(64) > 1 << 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ChaCha20 32-bit block counter would pass 2^32 within this data",
+        ));
+    }
     let mut output = data.to_vec();
-    cipher.try_apply_keystream(&mut output).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "ChaCha20 32-bit block counter would pass 2^32 within this data",
-            )
-        })?;
+    // The crate's checked call also refuses the block numbered 2^32 - 1, which
+    // needs no wrap; the check above is the exact limit.
+    cipher.unchecked_apply_keystream(&mut output);
     Ok(output)
 }
 
@@ -98,6 +101,20 @@ mod tests {
         let out = super::encrypt_pack_entry(&four_blocks, &[0, 0, 0], path).unwrap();
         assert_ne!(out, four_blocks);
         assert_eq!(super::decrypt_pack_entry(&out, &[0, 0, 0], path).unwrap(), four_blocks);
+        // The fifth block has the last counter value; its bytes come from
+        // OpenSSL's ChaCha20 with the same key and nonce.
+        let five = super::encrypt_pack_entry(&[0x5A; 5 * 64], &[0, 0, 0], path).unwrap();
+        assert_eq!(five[..4 * 64], out);
+        assert_eq!(
+            five[4 * 64..],
+            [
+                0x92, 0xaa, 0x3a, 0xbd, 0x0c, 0x1a, 0x96, 0x24, 0xf9, 0x22, 0xc4, 0x1e, 0xce, 0x6f, 0x05, 0xc9,
+                0x16, 0xd0, 0x8d, 0x76, 0xfa, 0x1b, 0x54, 0xa9, 0x68, 0xb6, 0xc6, 0x44, 0xc4, 0xfb, 0x23, 0x8c,
+                0x06, 0x10, 0x49, 0xd4, 0x24, 0xa2, 0x17, 0xb8, 0x25, 0xad, 0x85, 0xa0, 0xe7, 0xb6, 0xb3, 0xe9,
+                0x4c, 0x8a, 0x0c, 0x31, 0xe5, 0x02, 0xd5, 0x50, 0x94, 0x3a, 0x3f, 0x22, 0x32, 0xc0, 0xf4, 0xec,
+            ]
+        );
+        assert_eq!(super::decrypt_pack_entry(&five[..4 * 64 + 1], &[0, 0, 0], path).unwrap(), [0x5A; 4 * 64 + 1]);
         let err = super::decrypt_pack_entry(&[0x5A; 5 * 64 + 1], &[0, 0, 0], path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
     }

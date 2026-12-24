@@ -2175,6 +2175,14 @@ fn dlc_merge_adds_new_rows_and_records_their_source() {
 
     assert_eq!(merge(&(one.0.clone(), vec![])), (error::BODY_PARSE, 0), "no header");
     assert_eq!(merge(&(one.0.clone(), base.1.clone())), (error::BODY_PARSE, 0), "another table's header");
+    // A listed row of its key alone, without the row index that follows it.
+    let mut key_only = table_206(&[row(5, "Dlc_Five", [])], 2, 4);
+    key_only.0.truncate(4);
+    let size_at = key_only.1.len() - 4;
+    key_only.1[size_at] = 4;
+    assert_eq!(merge(&key_only), (error::BODY_PARSE, 0), "rows listed, none read");
+    assert_eq!(merge(&table(&[])), (error::OK, 0), "no rows listed");
+    assert_eq!(source(4), (error::OUT_OF_RANGE, 0), "nothing was added");
     let (mut added, mut s) = (0, 0);
     let (b, hd) = (one.0.as_ptr(), one.1.as_ptr());
     unsafe {

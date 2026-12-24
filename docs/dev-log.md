@@ -25,6 +25,111 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-24 — Skill buffs decode in 259 more base entries; seven smaller fixes
+
+Fixes bug 6, the last one, of the "Tests for the code CI never ran" entry below. One of its "low" items
+was not low: the skill buff-tail guess went wrong on real tables, not only on made-up ones.
+
+- **Skill buff tails:** the tail size of a buff type is found by trying sizes until the rest of the entry
+  parses. With two buffs of a type not seen yet, only a tail that swallowed the second buff fitted, and
+  that wrong size was then used for the whole table. Now a candidate size also applies to the later buffs
+  of that type in the entry, sizes are learned first from entries with one buff and no inline condition,
+  and a buff flag above 1 means a misread. No decoded entry has a flag above 0 any more.
+  - Entries kept raw, before → after: 2.07.03 base 308 → 49 of 2,164, `dlc_01` 135 → 50 of 1,706; 2.05.01
+    base 304 → 49 of 2,160. Decoded base buffs 3,041 → 4,537.
+  - Cross-check: outside three types, every type has one size in all tables of 2.04, 2.05.01, 2.06 and
+    2.07.03, base and DLC. Type 45 really varies (its tail can hold a string, `lamp`). Types 87 and 118
+    changed with 2.06 and are used once per table; 118 looks like it holds inlined conditions.
+  - The probe has a budget of 1,000,000 buffs per search, because a made-up 200 KB entry took 8 s without
+    it (0.1 s now). The 2.07.03 base table needs about 1,100.
+  - An entry that cannot be decoded and whose tail also passes the validator caps (a text over 2,000 bytes,
+    a list over 50) still fails the whole table, as before; more made-up entries can now get there. Live
+    data stays under half of each cap, which a test checks.
+  - **Not established:** the meaning of any tail, and the exact split for a type used by one entry only.
+  - The round trip was byte-identical before and is now. Only `buff_level_list` / `buff_raw_fallback` of
+    `parse_skillinfo_from_*` in Python change; the C ABI does not expose buffs.
+- **Skill format:** an old-format table whose first buff is null is probed on its next entry.
+- **Undecoded ranges** of a save block stay inside the block.
+- **Row ranges:** an offset past the file costs its own row only, not the row before it too
+  (`entry_ranges`, and the palette table, which had its own copy).
+- **`globalgameevent`:** a row is read up to the next one, so a short row has group 0 instead of bytes of
+  its neighbour. The other parsers that slice to the end of the file read only the row head.
+- **Dye palette:** a pre-2.06 palette of one color keeps its `ConditionInfoKey`.
+- **`crimson_paver_read_from_file`** returns `BODY_PARSE` for a stamp it cannot read, as the bytes variant
+  does; it returned `IO`. The doc of the bytes variant said trailing bytes are tolerated; they are not.
+- **`decrypt_pack_entry`** accepts the block numbered 2^32 - 1. The test compares it with OpenSSL's output.
+- **Tests:** 1,042 passed, 0 failed, 48 ignored, with the live 2.07.03 install and saves and without them.
+  The skill tests now fail when more than 5 % of the entries stay raw (it was 20 %).
+- **CrimsonAtomtic:** no signature changed. A caller of `crimson_paver_read_from_file` that treats `IO` as
+  "unknown stamp" should look for `BODY_PARSE`.
+
+## 2026-12-24 — Save encoder: three odd bodies come back whole or are refused
+
+Fixes bug 5 of the "Tests for the code CI never ran" entry below. No known save has any of these shapes;
+each was reproduced by a failing test on a hand-built body first.
+
+- **List element stored away from its wrapper:** it was written again inline, so its payload ended up in
+  the body twice. It is refused now, as a locator child stored that way already was.
+  `ObjectLocatorWrapper::inline_payload` records which one it is. A transplant of such an element into
+  another save is refused too, although a copy there would lose nothing.
+- **Offset hidden in pad:** a block that carries undecoded pad was refused only when its length changed, so
+  two edits that cancel out moved the pad with a stale offset in it. The encoder now compares the block
+  with the original one: every field and pad in the same place, and the same pad bytes. An edit that moves
+  nothing still goes through, and a block without pad skips the comparison.
+- **Mask byte count outside 1..=16:** the decoder still sizes the mask from the schema, but keeps the stated
+  count, and the encoder writes it back. `mask_byte_count` in the Python dict is the stated value.
+- **`encode_body`** (Rust only) takes the whole original body instead of its prefix and schema bytes.
+- **Reviewed** by two independent readers of the encoder and of its callers: no wrong output found.
+- **Tests:** 1,036 passed, 0 failed, 48 ignored, with the live 2.07.03 install and saves and without them.
+- **CrimsonAtomtic:** nothing to do beyond the refresh an entry below asks for; codes and signatures are
+  unchanged.
+
+## 2026-12-24 — PackGroupBuilder writes only archives that read back
+
+Fixes bug 4 of the "Tests for the code CI never ran" entry below, and the `crimson_skillinfo_load_*` gap
+the next entry names. Both were reproduced by a failing test first.
+
+- **Now read back:** sibling names that differ inside a multi-byte character (they panicked; shared
+  prefixes are cut between characters), a directory with a leading `/`, an empty file behind a chunk over
+  the limit, and a group of only empty files (one empty `0.paz` for them to name).
+- **Now refused when added (`InvalidInput`):** a directory segment that with its `/` passes 255 bytes, a
+  directory path over 4,096 bytes (the reader's limit), and a NUL, which would split the extension table.
+- **Found on the way:** a path some thousand directories deep overflowed the call stack and ended the
+  process, Python included. Building and freeing the name trie are loops now; the deepest accepted path
+  builds on a 128 KiB stack. A file refused for its size no longer starts a chunk that is never written
+  (needs a file over 4 GiB; traced, not run), and more than 2 GiB of names is an error.
+- **Skill tables:** an index with no rows next to a non-empty body is `BODY_PARSE` in the C ABI, and an
+  error in `parse_skillinfo_from_bytes`.
+- **Measured:** the PAMT is byte-identical before and after for 68,824 names sampled from 57 live groups.
+  No live PAMT needs any of this: 2,201,349 files in 74 groups have no empty file, no non-ASCII name, no
+  leading `/`, no zero-size chunk, and no path segment over 124 bytes.
+- **Not established:** whether the game accepts an empty file or an empty chunk.
+- **Tests:** 1,035 passed, 0 failed, 48 ignored, with the live 2.07.03 install and without it.
+- **CrimsonAtomtic:** nothing to do beyond the refresh the next entry asks for.
+
+## 2026-12-24 — A dye slot or DLC table that does not read is an error, not an empty result
+
+Fixes bug 3 of the "Tests for the code CI never ran" entry below. Both paths returned OK with 0 when a
+table listed rows and none of them parsed, which is what a layout drift looks like. They now go through
+`check_rows`, the check the other table loaders already run, and return `BODY_PARSE`.
+
+- **`crimson_item_part_prefab_load_*` (all four):** the dye slot table is checked before the join. It also
+  has to come with its matching 2.06+ header now, as for the dye slot bridge itself.
+- **`crimson_{characterinfo,faction_info,factionnode}_merge_dlc_from_bytes`:** the shared merge checks how
+  many rows were read, not how many were added, so merging a DLC twice, or one whose keys the base table
+  all has, is still OK with 0. The handle is unchanged on refusal. One DLC faction too short for its group
+  keys refuses that DLC's table, as it does for the base table. `crimson_knowledgeinfo_merge_dlc_from_bytes`
+  shares the code but could not hit this: its rows come from the header alone.
+- **Not affected:** a table that lists no rows (`partprefabdyeslotinfo.dlc_01` is one) is still OK.
+- **Swept:** an independent read of every loader and merge in `src/c_abi` found one more of this kind, not
+  fixed: `crimson_skillinfo_load_*` accepts a header with a zero count next to a non-empty body and gives a
+  handle with 0 skills. It takes a zeroed or damaged header; found by reading, not run.
+- **Still not caught:** rows dropped one at a time in a table that otherwise reads. The live tests pin
+  those counts.
+- **Tests:** 1,030 passed, 0 failed, 48 ignored, with the live 2.07.03 install and without it.
+- **CrimsonAtomtic:** refresh the vendored copy; no API change. Its callers already treat a failed load or
+  merge as "skip this table" and note the failure, so a drift now shows up there.
+
 ## 2026-12-24 — Transplant refuses an element whose class the two saves define differently
 
 Fixes bug 2 of the "Tests for the code CI never ran" entry below. `crimson_save_transplant_list_element`

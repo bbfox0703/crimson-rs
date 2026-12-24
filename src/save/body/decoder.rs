@@ -90,7 +90,7 @@ fn decode_one_block(
             class_name: type_def.name.clone(),
             data_offset: entry.data_offset,
             data_size: entry.data_size,
-            mask_byte_count: mask_byte_count as u16,
+            mask_byte_count: actual_mask_bytes,
             mask_bytes,
             reserved_u32,
             fields,
@@ -134,7 +134,7 @@ fn decode_one_block(
         class_name: type_def.name.clone(),
         data_offset: entry.data_offset,
         data_size: entry.data_size,
-        mask_byte_count: mask_byte_count as u16,
+        mask_byte_count: actual_mask_bytes,
         mask_bytes,
         reserved_u32,
         fields,
@@ -472,6 +472,9 @@ fn is_placeholder_element(element: &ObjectBlock) -> bool {
     element.mask_bytes.is_empty() && element.fields.is_empty()
 }
 
+/// The parts of `region_start..region_end` no decoder claimed. A payload can
+/// lie outside the region (a locator pointing into another block); only its
+/// part inside counts.
 fn compute_undecoded_ranges(
     region_start: usize,
     region_end: usize,
@@ -484,6 +487,7 @@ fn compute_undecoded_ranges(
     let mut spans = Vec::new();
     let mut cursor = region_start;
     for (s, e) in decoded {
+        let s = s.min(region_end);
         if cursor < s {
             spans.push((cursor, s));
         }
@@ -853,6 +857,7 @@ fn decode_inline_object_locator(
                     sentinel1: child_sentinel1,
                     sentinel2: child_sentinel2,
                     payload_offset: child_payload_offset,
+                    inline_payload: inline_child,
                 }),
             }));
         }
@@ -1217,11 +1222,10 @@ fn decode_object_list_element(
             child_sentinel2,
             child_payload_offset,
             wrapper_prefix: _,
-            inline_child: _,
+            inline_child: inline,
         } => {
             let mut block = *b;
-            // Inline iff the child's bytes end exactly where the locator
-            // call ended — meaning wrapper and child are contiguous. We
+            // Inline: wrapper and child are contiguous. We
             // expand the element block to cover wrapper + child so a
             // single range describes the whole element's bytes.
             //
@@ -1230,7 +1234,6 @@ fn decode_object_list_element(
             // bytes are claimed by the outer object_list field's
             // start..end range.
             let _ = child_type_name;
-            let inline = (block.data_offset as usize + block.data_size as usize) == end;
             if inline {
                 block.data_offset = cursor as u32;
                 block.data_size = (end - cursor) as u32;
@@ -1244,6 +1247,7 @@ fn decode_object_list_element(
                 sentinel1: child_sentinel1,
                 sentinel2: child_sentinel2,
                 payload_offset: child_payload_offset,
+                inline_payload: inline,
             });
             Ok((end, block))
         }
@@ -1281,6 +1285,7 @@ fn decode_object_list_element(
                     sentinel1: child_sentinel1,
                     sentinel2: child_sentinel2,
                     payload_offset: child_payload_offset,
+                    inline_payload: false,
                 }),
             };
             Ok((end, block))
@@ -1757,6 +1762,19 @@ mod tests {
         assert!(b.trailing_pad.is_empty() && b.undecoded_ranges.is_empty());
     }
 
+    /// A payload in another block claims nothing here and adds no range there.
+    #[test]
+    fn undecoded_ranges_stay_inside_the_region() {
+        let (raw, _) = around(0, 4, |_| 5u32.to_le_bytes().to_vec());
+        let claim = |(start, end)| DecodedField { start, end, ..decode(&raw)[0].fields[0].clone() };
+        let ranges = |claimed: &[(usize, usize)]| {
+            compute_undecoded_ranges(187, 212, &claimed.iter().map(|&c| claim(c)).collect::<Vec<_>>())
+        };
+        assert_eq!(ranges(&[(187, 212), (223, 240)]), []);
+        assert_eq!(ranges(&[(187, 200), (223, 240)]), [(200, 212)]);
+        assert_eq!(ranges(&[(100, 190), (195, 230)]), [(190, 195)]);
+    }
+
     /// Up to 16 stray bytes between the forward walk and the tail are the
     /// block's trailing pad and round-trip; 17 are an undecoded range.
     #[test]
@@ -1858,7 +1876,8 @@ mod tests {
     }
 
     /// A list element whose payload sits elsewhere is read through its offset;
-    /// its range is the payload, while the list field covers the wrapper.
+    /// its range is the payload, while the list field covers the wrapper. It
+    /// cannot be re-encoded.
     #[test]
     fn list_element_payload_away_from_its_wrapper_is_followed() {
         let schema: &[TypeSpec] =
@@ -1880,6 +1899,8 @@ mod tests {
         assert_eq!((elements[0].data_offset as usize, elements[0].data_size as usize), (stored_at, blob.len()));
         assert_eq!(b.fields[1].end - b.fields[1].start, 18 + 18);
         assert_eq!(elements[0].locator_wrapper.as_ref().unwrap().payload_offset as usize, stored_at);
+        let err = reencode(&raw).unwrap_err().to_string();
+        assert!(err.contains("_list[0] has its payload away from its wrapper"), "{err}");
     }
 
     /// Inline bytes in front of a field that needs the legacy walk are read by
@@ -2108,7 +2129,7 @@ mod tests {
     }
 
     /// A mask byte count outside 1..=16 is not believed; the schema's field
-    /// count sizes the mask instead.
+    /// count sizes the mask instead. The stated count is written back.
     #[test]
     fn implausible_mask_byte_count_falls_back_to_the_schema() {
         let schema: &[TypeSpec] = &[LEAF];
@@ -2117,8 +2138,9 @@ mod tests {
             let at = first_field_at(schema, 1) - 7;
             raw[at..at + 2].copy_from_slice(&stated.to_le_bytes());
             let b = &decode(&raw)[0];
-            assert_eq!((b.mask_byte_count, b.mask_bytes.as_slice()), (1, &[1][..]));
+            assert_eq!((b.mask_byte_count, b.mask_bytes.as_slice()), (stated, &[1][..]));
             assert_eq!(u32_of(&b.fields[0]), 9);
+            assert_eq!(reencode(&raw).unwrap(), raw);
         }
     }
 

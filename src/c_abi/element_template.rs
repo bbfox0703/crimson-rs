@@ -534,6 +534,7 @@ fn locator_value(child: ObjectBlock, wrapper_prefix: Vec<u8>) -> FieldValue {
         sentinel1: GAME_SENTINEL,
         sentinel2: GAME_SENTINEL,
         payload_offset: 0,
+        inline_payload: true,
     });
     FieldValue::Locator {
         child_type_index: wrapper.type_index,
@@ -611,6 +612,7 @@ fn make_block(
             sentinel1,
             sentinel2,
             payload_offset: 0,
+            inline_payload: true,
         }),
     })
 }

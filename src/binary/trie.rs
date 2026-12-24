@@ -16,7 +16,7 @@ pub enum TrieEncoding {
 const MAX_TRIE_DEPTH: usize = 4096;
 /// Longest name a chain may resolve to. Real archive paths are a few hundred
 /// bytes at most.
-const MAX_TRIE_STRING: usize = 4096;
+pub(super) const MAX_TRIE_STRING: usize = 4096;
 /// Intermediate nodes are cached only up to this length (directory prefixes
 /// are short), so cache memory stays a small multiple of the buffer even for
 /// a crafted deep chain.
@@ -190,7 +190,7 @@ impl TrieStringBuffer {
 /// Matches the game's native 2.04 format ([`TrieEncoding::RelativeParent`]):
 /// 1. Split paths on `/` into directory segments
 /// 2. Non-root segments get `/` prepended
-/// 3. Siblings at each level are radix-compressed (byte-level prefix sharing)
+/// 3. Siblings at each level are radix-compressed (prefix sharing by whole characters)
 ///
 /// For example, `"gamedata/binary__"` and `"gamedata/binarygimmickchart__"`:
 /// - Root segment `"gamedata"` is shared
@@ -220,8 +220,7 @@ pub fn build_trie_buffer(strings: &[&str]) -> (Vec<u8>, Vec<i32>) {
     let mut buffer = Vec::new();
     let mut offsets = vec![-1i32; strings.len()];
 
-    // Emit root-level children (no "/" prefix)
-    emit_seg_children(&seg_root.children, -1, true, &mut buffer, &mut offsets);
+    emit_nodes(&seg_root, &mut buffer, &mut offsets);
 
     (buffer, offsets)
 }
@@ -233,25 +232,30 @@ struct SegNode {
     terminal_indices: Vec<usize>,
 }
 
-fn seg_insert(node: &mut SegNode, segments: &[&str], string_index: usize) {
-    if segments.is_empty() {
-        node.terminal_indices.push(string_index);
-        return;
-    }
-
-    for (name, child) in &mut node.children {
-        if name == segments[0] {
-            seg_insert(child, &segments[1..], string_index);
-            return;
+/// Frees the levels below one at a time: the derived drop would recurse once
+/// per directory level.
+impl Drop for SegNode {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some((_, mut child)) = pending.pop() {
+            pending.append(&mut child.children);
         }
     }
+}
 
-    let mut new_child = SegNode {
-        children: Vec::new(),
-        terminal_indices: Vec::new(),
-    };
-    seg_insert(&mut new_child, &segments[1..], string_index);
-    node.children.push((segments[0].to_string(), new_child));
+fn seg_insert(mut node: &mut SegNode, segments: &[&str], string_index: usize) {
+    for segment in segments {
+        let at = match node.children.iter().position(|(name, _)| name == segment) {
+            Some(at) => at,
+            None => {
+                let child = SegNode { children: Vec::new(), terminal_indices: Vec::new() };
+                node.children.push((segment.to_string(), child));
+                node.children.len() - 1
+            }
+        };
+        node = &mut node.children[at].1;
+    }
+    node.terminal_indices.push(string_index);
 }
 
 // ── Sibling radix compression + serialization (phase 2) ─────────────────
@@ -266,8 +270,10 @@ struct SibRadix {
     seg_idx: Option<usize>,
 }
 
+/// Bytes `a` and `b` share, in whole characters: each node's text has to be
+/// UTF-8 of its own.
 fn common_prefix_len(a: &str, b: &str) -> usize {
-    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum()
 }
 
 fn sib_radix_insert(node: &mut SibRadix, remaining: &str, seg_idx: usize) {
@@ -312,26 +318,55 @@ fn sib_radix_insert(node: &mut SibRadix, remaining: &str, seg_idx: usize) {
     });
 }
 
-/// Build a sibling radix trie from segment children and serialize to buffer.
-fn emit_seg_children(
-    seg_children: &[(String, SegNode)],
+/// A radix node still to be written: the node, its parent's offset, and the
+/// siblings its `seg_idx` points into.
+type PendingNode<'a> = (SibRadix, i32, &'a [(String, SegNode)]);
+
+/// Write the trie depth-first: a node, then the directory level under the
+/// segment it completes, then its radix continuations. A stack instead of
+/// recursion, so a deep path cannot overflow the call stack.
+fn emit_nodes(root: &SegNode, buffer: &mut Vec<u8>, offsets: &mut [i32]) {
+    let mut pending: Vec<PendingNode> = Vec::new();
+    push_level(&root.children, -1, true, &mut pending);
+
+    while let Some((node, parent_offset, siblings)) = pending.pop() {
+        let my_offset = buffer.len() as i32;
+        let distance = if parent_offset < 0 {
+            0
+        } else {
+            (my_offset - parent_offset) as u32
+        };
+        write_uleb128(distance, buffer);
+        let frag_bytes = node.fragment.as_bytes();
+        buffer.push(frag_bytes.len() as u8);
+        buffer.extend_from_slice(frag_bytes);
+
+        for child in node.children.into_iter().rev() {
+            pending.push((child, my_offset, siblings));
+        }
+        if let Some(ci) = node.seg_idx {
+            let seg_node = &siblings[ci].1;
+            for &idx in &seg_node.terminal_indices {
+                offsets[idx] = my_offset;
+            }
+            push_level(&seg_node.children, my_offset, false, &mut pending);
+        }
+    }
+}
+
+/// Radix-compress one directory level and queue its nodes, the first on top.
+fn push_level<'a>(
+    siblings: &'a [(String, SegNode)],
     parent_offset: i32,
     is_root_level: bool,
-    buffer: &mut Vec<u8>,
-    offsets: &mut [i32],
+    pending: &mut Vec<PendingNode<'a>>,
 ) {
-    if seg_children.is_empty() {
-        return;
-    }
-
-    // Build radix trie from sibling fragments
     let mut radix_root = SibRadix {
         fragment: String::new(),
         children: Vec::new(),
         seg_idx: None,
     };
-
-    for (ci, (seg_name, _)) in seg_children.iter().enumerate() {
+    for (ci, (seg_name, _)) in siblings.iter().enumerate() {
         let fragment = if is_root_level {
             seg_name.clone()
         } else {
@@ -340,52 +375,13 @@ fn emit_seg_children(
         sib_radix_insert(&mut radix_root, &fragment, ci);
     }
 
-    // Serialize the radix trie depth-first
-    emit_sib_radix(&radix_root, parent_offset, seg_children, buffer, offsets);
-}
-
-fn emit_sib_radix(
-    node: &SibRadix,
-    parent_offset: i32,
-    seg_children: &[(String, SegNode)],
-    buffer: &mut Vec<u8>,
-    offsets: &mut [i32],
-) {
-    // Virtual root — just recurse
-    if node.fragment.is_empty() {
-        for child in &node.children {
-            emit_sib_radix(child, parent_offset, seg_children, buffer, offsets);
-        }
-        return;
+    for child in radix_root.children.into_iter().rev() {
+        pending.push((child, parent_offset, siblings));
     }
-
-    // Write this node's entry
-    let my_offset = buffer.len() as i32;
-    let distance = if parent_offset < 0 {
-        0
-    } else {
-        (my_offset - parent_offset) as u32
-    };
-    write_uleb128(distance, buffer);
-    let frag_bytes = node.fragment.as_bytes();
-    buffer.push(frag_bytes.len() as u8);
-    buffer.extend_from_slice(frag_bytes);
-
-    // If this completes a segment, record terminals and recurse into subtree
-    if let Some(ci) = node.seg_idx {
-        let seg_node = &seg_children[ci].1;
-
-        for &idx in &seg_node.terminal_indices {
-            offsets[idx] = my_offset;
-        }
-
-        // Emit this segment's children (next directory level)
-        emit_seg_children(&seg_node.children, my_offset, false, buffer, offsets);
-    }
-
-    // Emit radix continuations (sibling prefix sharing)
-    for child in &node.children {
-        emit_sib_radix(child, my_offset, seg_children, buffer, offsets);
+    // A path starting with `/` has an empty first segment, which gets no node:
+    // what is under it starts with its own `/`.
+    if let Some(ci) = radix_root.seg_idx {
+        push_level(&siblings[ci].1.children, parent_offset, false, pending);
     }
 }
 
@@ -677,6 +673,38 @@ mod tests {
             }
         }
         assert_eq!(TrieStringBuffer::new(buf.clone()).raw_data(), buf);
+    }
+
+    /// The deepest path a reader accepts builds on a small stack.
+    #[test]
+    fn test_build_trie_deep_path_needs_little_stack() {
+        let build = || {
+            let path = "/".repeat(MAX_TRIE_STRING);
+            let (buf, offsets) = build_trie_buffer(&[&path]);
+            let mut trie = TrieStringBuffer::with_encoding(buf, TrieEncoding::RelativeParent);
+            assert_eq!(trie.get_string(offsets[0]).unwrap(), path);
+        };
+        std::thread::Builder::new().stack_size(128 << 10).spawn(build).unwrap().join().unwrap();
+    }
+
+    /// Every built name reads back, whatever its characters and slashes.
+    #[test]
+    fn test_build_trie_reads_back_unusual_names() {
+        let cases: [&[&str]; 5] = [
+            // Siblings that differ in the second or third byte of a character.
+            &["é", "è", "日", "旦", "本日", "本旦"],
+            &["d/é.x", "d/è.x", "d/éa"],
+            // Leading, doubled and trailing slashes.
+            &["/a", "/a/b", "/ab", "a"],
+            &["/", "//", "", "x"],
+            &["a/", "a//b", "a", "//a"],
+        ];
+        for names in cases {
+            let (buf, offsets) = build_trie_buffer(names);
+            let mut trie = TrieStringBuffer::with_encoding(buf, TrieEncoding::RelativeParent);
+            let read: Vec<String> = offsets.iter().map(|&o| trie.get_string(o).unwrap()).collect();
+            assert_eq!(read, names);
+        }
     }
 
     /// Siblings that are prefixes of one another, in every insertion order,
