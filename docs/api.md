@@ -175,6 +175,10 @@ builder.add_file_from_path("textures", "icon.dds", "/path/to/icon.dds")
 pamt_bytes = builder.finish()  # writes .paz chunks + 0.pamt, returns PAMT bytes
 ```
 
+Adding a file raises when the PAMT cannot store its path: a directory segment over
+255 bytes (counting the `/` before it), a file name over 255 bytes, a directory path over
+4,096 bytes, or a NUL character.
+
 ---
 
 ## Compression

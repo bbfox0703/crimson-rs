@@ -679,6 +679,7 @@ mod synthetic_tests {
         let rc = unsafe { crimson_skillinfo_load_from_bytes(ptr::null(), 0, ptr::null(), 0, &mut h) };
         assert_eq!((rc, h.is_null()), (error::BODY_PARSE, true));
         assert_eq!(count(&load(&[0, 0], &[]).unwrap()), 0);
+        assert_eq!(load(&[0, 0], &sample().1).err(), Some(error::BODY_PARSE), "a body the index does not list");
     }
 
     #[test]

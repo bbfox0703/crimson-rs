@@ -25,6 +25,29 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-24 — PackGroupBuilder writes only archives that read back
+
+Fixes bug 4 of the "Tests for the code CI never ran" entry below, and the `crimson_skillinfo_load_*` gap
+the next entry names. Both were reproduced by a failing test first.
+
+- **Now read back:** sibling names that differ inside a multi-byte character (they panicked; shared
+  prefixes are cut between characters), a directory with a leading `/`, an empty file behind a chunk over
+  the limit, and a group of only empty files (one empty `0.paz` for them to name).
+- **Now refused when added (`InvalidInput`):** a directory segment that with its `/` passes 255 bytes, a
+  directory path over 4,096 bytes (the reader's limit), and a NUL, which would split the extension table.
+- **Found on the way:** a path some thousand directories deep overflowed the call stack and ended the
+  process, Python included. Building and freeing the name trie are loops now; the deepest accepted path
+  builds on a 128 KiB stack. A file refused for its size no longer starts a chunk that is never written
+  (needs a file over 4 GiB; traced, not run), and more than 2 GiB of names is an error.
+- **Skill tables:** an index with no rows next to a non-empty body is `BODY_PARSE` in the C ABI, and an
+  error in `parse_skillinfo_from_bytes`.
+- **Measured:** the PAMT is byte-identical before and after for 68,824 names sampled from 57 live groups.
+  No live PAMT needs any of this: 2,201,349 files in 74 groups have no empty file, no non-ASCII name, no
+  leading `/`, no zero-size chunk, and no path segment over 124 bytes.
+- **Not established:** whether the game accepts an empty file or an empty chunk.
+- **Tests:** 1,035 passed, 0 failed, 48 ignored, with the live 2.07.03 install and without it.
+- **CrimsonAtomtic:** nothing to do beyond the refresh the next entry asks for.
+
 ## 2026-12-24 — A dye slot or DLC table that does not read is an error, not an empty result
 
 Fixes bug 3 of the "Tests for the code CI never ran" entry below. Both paths returned OK with 0 when a

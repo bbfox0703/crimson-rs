@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::pamt::*;
-use super::trie::build_trie_buffer;
+use super::trie::{MAX_TRIE_STRING, build_trie_buffer};
 use crate::crypto::chacha20;
 use crate::crypto::checksum;
 
@@ -465,6 +465,26 @@ pub fn process_file(
     Ok((processed, flags))
 }
 
+/// Refuse a path the PAMT cannot store: a trie node holds at most 255 bytes,
+/// which below the first directory segment include the `/` before it; a whole
+/// path is bounded by what the reader accepts; and NUL separates the entries of
+/// the extension table.
+fn check_pamt_path(dir_path: &str, file_name: &str) -> io::Result<()> {
+    let refuse = |what: &str| {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{dir_path:?} / {file_name:?}: {what}")))
+    };
+    if file_name.len() > 255 || dir_path.split('/').enumerate().any(|(i, s)| s.len() + usize::from(i > 0) > 255) {
+        return refuse("a path segment is longer than 255 bytes, its leading / included");
+    }
+    if dir_path.len() > MAX_TRIE_STRING {
+        return refuse("the directory path is too long");
+    }
+    if dir_path.contains('\0') || file_name.contains('\0') {
+        return refuse("the path holds a NUL character");
+    }
+    Ok(())
+}
+
 // ── Pack Group Builder (streaming to disk) ────────────────────────────────
 
 /// Metadata for a file that has been added to a chunk (no data kept in memory).
@@ -529,6 +549,7 @@ impl PackGroupBuilder {
     /// The data is compressed/encrypted and appended to the current .paz chunk.
     /// If the chunk exceeds max_chunk_size, it is flushed to disk first.
     pub fn add_file(&mut self, dir_path: &str, file_name: &str, data: &[u8]) -> io::Result<()> {
+        check_pamt_path(dir_path, file_name)?;
         let full_path = if dir_path.is_empty() {
             file_name.to_string()
         } else {
@@ -543,28 +564,24 @@ impl PackGroupBuilder {
             &full_path,
         )?;
 
-        let compressed_size = processed.len() as u64;
+        // The PAMT stores these as u32 / u16; a value past those is refused
+        // rather than silently truncated. The sizes are checked before the
+        // flush, so a refused file does not start a chunk.
+        let compressed_size = u32::try_from(processed.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a file past 4 GiB compressed"))?;
+        let uncompressed_size = u32::try_from(data.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a file past 4 GiB"))?;
 
-        // Flush current chunk if adding this file would exceed max_chunk_size
-        if !self.current_chunk_data.is_empty()
-            && self.current_chunk_data.len() as u64 + compressed_size > self.max_chunk_size
+        // Flush current chunk if adding this file would exceed max_chunk_size.
+        // An empty file never does, even behind one file over the limit: a
+        // chunk opened for it would hold nothing and not be written.
+        if compressed_size > 0
+            && !self.current_chunk_data.is_empty()
+            && self.current_chunk_data.len() as u64 + u64::from(compressed_size) > self.max_chunk_size
         {
             self.flush_current_chunk()?;
         }
 
-        // The PAMT stores these as u32 / u16, and the trie as one length byte
-        // per name fragment (every fragment lies inside one path segment); a
-        // value past those is refused rather than silently truncated.
-        if dir_path.split('/').chain([file_name]).any(|s| s.len() > 255) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("a path segment of {dir_path}/{file_name} is longer than 255 bytes"),
-            ));
-        }
         let chunk_offset = u32::try_from(self.current_chunk_data.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a .paz chunk past 4 GiB"))?;
         let chunk_id = u16::try_from(self.current_chunk_id).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "more than 65,536 .paz chunks"))?;
-        let compressed_size = u32::try_from(compressed_size).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a file past 4 GiB compressed"))?;
-        let uncompressed_size = u32::try_from(data.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a file past 4 GiB"))?;
         self.current_chunk_data.extend_from_slice(&processed);
 
         self.file_metas.push(FileMeta {
@@ -593,12 +610,8 @@ impl PackGroupBuilder {
         self.add_file(dir_path, file_name, &data)
     }
 
-    /// Flush the current in-progress chunk to disk.
+    /// Write the current in-progress chunk to disk and start the next one.
     fn flush_current_chunk(&mut self) -> io::Result<()> {
-        if self.current_chunk_data.is_empty() {
-            return Ok(());
-        }
-
         let crc = checksum::calculate_checksum(&self.current_chunk_data);
         let size = u32::try_from(self.current_chunk_data.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a .paz chunk past 4 GiB"))?;
 
@@ -622,14 +635,17 @@ impl PackGroupBuilder {
 
     /// Finish building: flush remaining data, write 0.pamt, return PAMT bytes.
     pub fn finish(mut self) -> io::Result<Vec<u8>> {
-        // Flush any remaining chunk data
-        self.flush_current_chunk()?;
-
-        if self.finished_chunks.is_empty() {
+        if self.file_metas.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "no files were added",
             ));
+        }
+
+        // Flush any remaining chunk data. A group of empty files still needs
+        // the chunk they name.
+        if !self.current_chunk_data.is_empty() || self.finished_chunks.is_empty() {
+            self.flush_current_chunk()?;
         }
 
         // Build PAMT from metadata
@@ -694,6 +710,10 @@ impl PackGroupBuilder {
             })?);
         }
         let (file_names_buffer, file_name_offsets) = build_trie_buffer(&file_names);
+        // Name offsets are stored as i32.
+        if dir_names_buffer.len().max(file_names_buffer.len()) > i32::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "more than 2 GiB of file names"));
+        }
         let mut extensions_buffer = extensions.join("\0").into_bytes();
         extensions_buffer.push(0);
 
@@ -1747,6 +1767,63 @@ mod tests {
         let err = extract_file(dir.path(), &files[0], "d", &[0; 3]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(err.to_string().contains("0.paz"), "{err}");
+    }
+
+    /// Pack `files` as `(dir, name, data)` and read every one back.
+    fn assert_group_reads_back(max_chunk_size: u64, files: &[(&str, &str, &[u8])]) {
+        for compression in [Compression::None, Compression::Lz4, Compression::Zlib] {
+            let dir = make_tempdir();
+            let mut b = PackGroupBuilder::new(dir.path(), compression, CryptoType::ChaCha20, [2, 14, 97], max_chunk_size);
+            for (d, name, data) in files {
+                b.add_file(d, name, data).unwrap();
+            }
+            let pamt = PackMeta::parse(&b.finish().unwrap(), None).unwrap();
+            for (d, name, data) in files {
+                let resolved = pamt.directories.iter().find(|x| x.path == *d).unwrap();
+                let file = resolved.files.iter().find(|f| f.name == *name).unwrap();
+                let out = extract_file(dir.path(), file, d, &[2, 14, 97]).unwrap();
+                assert!(out == *data, "{d}/{name} with {compression:?}");
+            }
+        }
+    }
+
+    /// An empty file takes no room, so it never opens a chunk of its own; a
+    /// group with nothing else gets one empty chunk for its files to name.
+    #[test]
+    fn empty_files_read_back() {
+        let big = [7u8; 100];
+        assert_group_reads_back(10, &[("d", "big.bin", &big), ("d", "none.bin", b"")]);
+        assert_group_reads_back(10, &[("d", "none.bin", b""), ("d", "big.bin", &big), ("d", "more.bin", &big)]);
+        assert_group_reads_back(10, &[("d", "a.bin", b""), ("e", "b.bin", b"")]);
+    }
+
+    #[test]
+    fn unusual_names_read_back() {
+        let long = format!("top/{}", "d".repeat(254));
+        assert_group_reads_back(
+            1 << 20,
+            &[("資料/é", "日.txt", b"1"), ("資料/è", "旦.txt", b"2"), ("/lead", "x.txt", b"3"), (&long, "y.txt", b"4")],
+        );
+    }
+
+    /// Paths the name tries or the extension table cannot hold are refused
+    /// when they are added, and leave the group as it was.
+    #[test]
+    fn builder_refuses_paths_a_pamt_cannot_hold() {
+        let dir = make_tempdir();
+        let mut b = builder(dir.path(), 1 << 20);
+        b.add_file("d", "a.bin", b"x").unwrap();
+        // A segment below the first shares its length byte with a `/`.
+        let below = format!("top/{}", "d".repeat(255));
+        let too_long = vec!["d"; 2049].join("/");
+        for (d, name) in [(below.as_str(), "a"), (too_long.as_str(), "a"), ("d", "a.b\0c"), ("d\0", "a")] {
+            let err = b.add_file(d, name, b"x").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        let longest = vec!["d"; 2048].join("/");
+        b.add_file(&longest, "a", b"x").unwrap();
+        let pamt = PackMeta::parse(&b.finish().unwrap(), None).unwrap();
+        assert_eq!(pamt.directories.iter().map(|d| d.files.len()).sum::<usize>(), 2);
     }
 
     /// A group needs a file, and its extension table has 256 entries of which

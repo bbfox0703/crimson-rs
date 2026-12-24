@@ -145,6 +145,12 @@ impl SkillData {
     /// `format` is detected when `None`.
     fn parse_legacy(pabgh: &[u8], pabgb: &[u8], format: Option<SkillFormat>) -> io::Result<Self> {
         let index = parse_pabgh(pabgh)?;
+        if index.is_empty() && !pabgb.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("skill: the index lists no rows for a body of {} bytes", pabgb.len()),
+            ));
+        }
         let ranges = entry_ranges(&index, pabgb.len());
 
         let format = match format {
@@ -1047,6 +1053,8 @@ mod tests {
             assert_eq!(parse(&legacy(&[e])).format, SkillFormat::WithField58);
         }
         assert!(parse(&(vec![0, 0], vec![])).entries.is_empty(), "a table without rows");
+        let e = SkillData::parse(&[0, 0], &[1]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "a body no row covers");
     }
 
     /// Entries written out of key order come back in the header's order, with
