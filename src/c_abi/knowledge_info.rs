@@ -30,7 +30,7 @@ use std::os::raw::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::error;
-use super::EntrySources;
+use super::{Absorbed, EntrySources};
 use super::paloc::CrimsonPalocHandle;
 use crate::crypto::checksum::calculate_checksum;
 use crate::knowledge_info::parse_knowledge_info_lossy;
@@ -64,22 +64,23 @@ impl CrimsonKnowledgeInfoHandle {
     }
 
     /// Add the rows whose key is new (first wins — see mission_info::from_bytes
-    /// for the rationale); returns how many.
-    fn absorb(&mut self, data: &[u8], header: Option<&[u8]>, source: u8) -> u32 {
+    /// for the rationale); returns how many rows there were
+    /// and how many it added.
+    fn absorb(&mut self, data: &[u8], header: Option<&[u8]>, source: u8) -> Absorbed {
         let raw = match header {
             Some(h) => crate::knowledge_info::parse_knowledge_info_lossy_with_header(data, h),
             None => parse_knowledge_info_lossy(data),
         };
-        let mut added = 0;
+        let mut out = Absorbed { read: raw.len(), added: 0 };
         for e in raw {
             if let std::collections::hash_map::Entry::Vacant(v) = self.by_key.entry(e.key) {
                 v.insert(e.name.clone());
                 self.entries.push((e.key, e.name));
                 self.sources.push(source);
-                added += 1;
+                out.added += 1;
             }
         }
-        added
+        out
     }
 }
 
@@ -280,6 +281,8 @@ pub unsafe extern "C" fn crimson_knowledgeinfo_lookup_string_key(
 /// handle. Adds only the rows whose key the handle lacks, after the existing
 /// entries; a shared key keeps the base row (on 2.06 base and `dlc_01` agree
 /// on every field this bridge exposes). `*out_added` = rows added.
+/// `BODY_PARSE`, with the handle unchanged, when the header does not match the
+/// body or lists rows of which none reads.
 ///
 /// **Optional.** Without the DLC installed (Steam installs `dlc/dlc_01` only
 /// for owners) skip this call: every function works on the base rows alone.

@@ -1068,6 +1068,56 @@ fn dlc_rows_merge_after_the_base_rows() {
     );
 }
 
+/// A DLC table that lists rows of which none reads is an error, not a DLC that
+/// adds nothing; one that lists no rows is the latter. Knowledge is not here:
+/// it takes its rows from the header alone, so listed rows always read.
+#[test]
+fn dlc_table_whose_rows_do_not_read_is_refused() {
+    use super::{faction_info as f, faction_node_info as n};
+    use crate::test_synthetic::table_206;
+    fn check<H>(b: &Bridge<H>, merge: MergeDlc<H>) {
+        let base = b.table(&[row(1, "Base_One", rest())]);
+        let l = b.load(&base.0, &base.1).unwrap();
+        let add = |(body, header): &(Vec<u8>, Vec<u8>)| {
+            let mut added = u32::MAX;
+            let rc = unsafe { merge(l.h, body.as_ptr(), body.len(), header.as_ptr(), header.len(), &mut added) };
+            (rc, added)
+        };
+        // A row of its key alone, without the row index that follows it.
+        let key_only = {
+            let (mut body, mut header) = table_206(&[row(2, "Dlc_Two", [])], 2, 4);
+            body.truncate(4);
+            let size_at = header.len() - 4;
+            header[size_at] = 4;
+            (body, header)
+        };
+        assert_eq!(add(&key_only), (error::BODY_PARSE, 0));
+        assert_eq!(b.rows(&l), owned(&[(1, "Base_One")]));
+        assert_eq!(add(&table_206(&[], 2, 4)), (error::OK, 0), "no rows listed");
+    }
+    check(&faction_info::bridge(), f::crimson_faction_info_merge_dlc_from_bytes);
+    check(&faction_node_info::bridge(), n::crimson_factionnode_merge_dlc_from_bytes);
+}
+
+/// One DLC faction too short for its group keys refuses the whole DLC table.
+#[test]
+fn dlc_faction_row_without_group_keys_is_refused() {
+    let b = faction_info::bridge();
+    let (body, header) = b.table(&[row(1, "Faction_Base", faction_rest(10, 20))]);
+    let l = b.load(&body, &header).unwrap();
+    let mut short = faction_rest(12, 22);
+    short.pop();
+    let (body, header) = b.table(&[row(2, "Faction_Dlc", faction_rest(12, 22)), row(3, "Faction_Short", short)]);
+    let mut added = u32::MAX;
+    let rc = unsafe {
+        super::faction_info::crimson_faction_info_merge_dlc_from_bytes(
+            l.h, body.as_ptr(), body.len(), header.as_ptr(), header.len(), &mut added,
+        )
+    };
+    assert_eq!((rc, added), (error::BODY_PARSE, 0));
+    assert_eq!(b.rows(&l), owned(&[(1, "Faction_Base")]));
+}
+
 // ── What single tables add ─────────────────────────────────────────────────
 
 /// A `faction` row's rest: 3 bytes, the group key, the relation group key.

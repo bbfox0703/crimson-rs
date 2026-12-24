@@ -25,6 +25,29 @@ landed together. **Reading tip:** grep `^## ` for the index, then read from the 
 
 -----
 
+## 2026-12-24 — A dye slot or DLC table that does not read is an error, not an empty result
+
+Fixes bug 3 of the "Tests for the code CI never ran" entry below. Both paths returned OK with 0 when a
+table listed rows and none of them parsed, which is what a layout drift looks like. They now go through
+`check_rows`, the check the other table loaders already run, and return `BODY_PARSE`.
+
+- **`crimson_item_part_prefab_load_*` (all four):** the dye slot table is checked before the join. It also
+  has to come with its matching 2.06+ header now, as for the dye slot bridge itself.
+- **`crimson_{characterinfo,faction_info,factionnode}_merge_dlc_from_bytes`:** the shared merge checks how
+  many rows were read, not how many were added, so merging a DLC twice, or one whose keys the base table
+  all has, is still OK with 0. The handle is unchanged on refusal. One DLC faction too short for its group
+  keys refuses that DLC's table, as it does for the base table. `crimson_knowledgeinfo_merge_dlc_from_bytes`
+  shares the code but could not hit this: its rows come from the header alone.
+- **Not affected:** a table that lists no rows (`partprefabdyeslotinfo.dlc_01` is one) is still OK.
+- **Swept:** an independent read of every loader and merge in `src/c_abi` found one more of this kind, not
+  fixed: `crimson_skillinfo_load_*` accepts a header with a zero count next to a non-empty body and gives a
+  handle with 0 skills. It takes a zeroed or damaged header; found by reading, not run.
+- **Still not caught:** rows dropped one at a time in a table that otherwise reads. The live tests pin
+  those counts.
+- **Tests:** 1,030 passed, 0 failed, 48 ignored, with the live 2.07.03 install and without it.
+- **CrimsonAtomtic:** refresh the vendored copy; no API change. Its callers already treat a failed load or
+  merge as "skip this table" and note the failure, so a drift now shows up there.
+
 ## 2026-12-24 — Transplant refuses an element whose class the two saves define differently
 
 Fixes bug 2 of the "Tests for the code CI never ran" entry below. `crimson_save_transplant_list_element`

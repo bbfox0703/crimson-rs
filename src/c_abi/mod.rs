@@ -337,9 +337,18 @@ impl EntrySources {
     }
 }
 
+/// What a table gave a handle that takes rows by key, first one wins.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Absorbed {
+    /// Rows the parser returned.
+    pub read: usize,
+    /// Rows among them whose key was new.
+    pub added: u32,
+}
+
 /// Shared body of every `*_merge_dlc_from_bytes`: argument checks, slices
 /// and the panic guard. `merge` adds the rows whose key the handle lacks and
-/// returns how many it added.
+/// returns how many rows it read and how many of them it added.
 ///
 /// The DLC table's `.staticinfoheader` is required (`BODY_PARSE` without it):
 /// a 2.06 body carries no names, and a body-only scan of it adds junk rows.
@@ -355,7 +364,7 @@ pub(crate) unsafe fn merge_dlc_ffi<H>(
     header: *const u8,
     header_len: usize,
     out_added: *mut u32,
-    merge: impl FnOnce(&mut H, &[u8], &[u8]) -> u32,
+    merge: impl FnOnce(&mut H, &[u8], &[u8]) -> Absorbed,
 ) -> i32 {
     if handle.is_null() || out_added.is_null() {
         return error::NULL_ARG;
@@ -377,7 +386,12 @@ pub(crate) unsafe fn merge_dlc_ffi<H>(
         if crate::binary::static_header::detect_named_pair(header, body).is_none() {
             return error::BODY_PARSE;
         }
-        let added = merge(h, body, header);
+        let Absorbed { read, added } = merge(h, body, header);
+        // Nor is a table whose listed rows all fail to read. The handle is
+        // unchanged then: there was nothing to add.
+        if let Err(code) = check_rows(body, Some(header), read) {
+            return code;
+        }
         unsafe { *out_added = added };
         error::OK
     }))
