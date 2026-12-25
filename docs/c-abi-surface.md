@@ -609,6 +609,20 @@ Remaining work is **optional follow-ons only**:
     `crimson_item_part_prefab_merge_dlc_from_bytes` (82 of 85 DLC-only dyeable
     items on 2.06).
 
+**Open doc fix** (found 2026-12-25 from the C# editor, where it is KD-31; no behaviour change):
+- The field table on `CrimsonItemRecord` in `src/c_abi/all_items.rs` says `inventory_key` is
+  "`_inventoryKey` for inventory entries (u16 widened); 0 for other kinds". The code sets it for two
+  more kinds. What it holds, by `container_kind`:
+  - `INVENTORY`: the container's `_inventoryKey`.
+  - `MERCENARY_INVENTORY`: the item's own `_inventoryKey`.
+  - `ACTIVE_USE_RESERVE`: the reserve slot's `_inventoryType`.
+  - `ACTIVE_EQUIP`, `MERCENARY_EQUIP`: always 0.
+  - Any of the first three is 0 when the save leaves the field absent.
+
+  To do: correct that table row, then delete this item. The editor's own comment
+  (`ItemRecord.InventoryKey`) is already right; after the fix reaches `main` and the editor refreshes
+  its vendored copy, its KD-31 row in `docs/known-defects.md` can go.
+
 ## Rust module structure
 
 ```
